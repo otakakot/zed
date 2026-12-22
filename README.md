@@ -1,6 +1,17 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
+# Zedz
+
+Zedz は [Zed](https://github.com/zed-industries/zed) の macOS 向けフォークです。[otakakot](https://github.com/otakakot) が以下の機能を追加しました。
+
+- **AI スレッドの分割** — モデルを変更できるスレッドで「Split Thread Right」を選ぶと、右に新しいペインが開きます。各ペインでモデル、入力欄、履歴の表示と検索は独立しています。AI は全ペインの会話を参照できるので、一方で設計を相談し、もう一方で別のモデルに実装を依頼できます。送信は順番に処理され、最後の分割を閉じると全履歴が再び表示されます。
+- **公式 Zed との併用** — [`./script/build-zedz --install`](./script/build-zedz) で `~/Applications/Zedz.app` と専用 CLI `~/.local/bin/zedz` をインストールできます。`zedz .` で現在のディレクトリを開けます。
+- **Zed の設定を共有** — 設定やキーバインドは両アプリで同じ `~/.config/zed` を使います。どちらで編集しても両方に反映されます。拡張機能やデータベースはアプリごとに管理します。
+- **起動時の[自動更新](./script/update-zedz)** — その日最初の起動時に、バックグラウンドで上流の `main` を確認します。更新があれば、一時的な Git worktree でローカルの `main` と統合し、関連テストとビルドに成功した場合だけアプリを更新します。変更は次回起動時に反映されます。作業中のファイルやローカルの `main` は変更しません。
+
+---
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
