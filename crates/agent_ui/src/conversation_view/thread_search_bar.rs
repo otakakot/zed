@@ -350,7 +350,7 @@ impl ThreadSearchBar {
         let thread = self.thread.read(cx);
         let entry_view_state = self.entry_view_state.read(cx);
         for (entry_ix, entry) in thread.entries().iter().enumerate() {
-            if entry_view_state.hidden_entries.contains(&entry_ix) {
+            if !entry_view_state.is_visible(entry_ix) {
                 continue;
             }
             match entry {

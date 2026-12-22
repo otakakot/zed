@@ -2061,33 +2061,24 @@ impl ConversationView {
         views
     }
 
+    fn splittable_thread(&self, cx: &App) -> Option<Entity<ThreadView>> {
+        let root = self.root_thread_view()?;
+        let config = root.read(cx).config_options_view.as_ref()?;
+        (self.active_thread() == Some(&root) && config.read(cx).supports_split()).then_some(root)
+    }
+
     pub(crate) fn can_split_thread(&self, cx: &App) -> bool {
-        let Some(root) = self.root_thread_view() else {
-            return false;
-        };
-        self.active_thread() == Some(&root)
-            && root
-                .read(cx)
-                .config_options_view
-                .as_ref()
-                .is_some_and(|view| view.read(cx).supports_split())
+        self.splittable_thread(cx).is_some()
     }
 
     pub(crate) fn split_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.root_thread_view() else {
+        let Some(root) = self.splittable_thread(cx) else {
             return;
         };
         let Some(connected) = self.as_connected() else {
             return;
         };
         let primary = root.read(cx);
-        let Some(config) = primary.config_options_view.clone() else {
-            return;
-        };
-        if !config.read(cx).supports_split() {
-            return;
-        }
-        let gate = primary.split_gate.clone().unwrap_or_default();
         let pane = self.new_thread_view(
             primary.thread.clone(),
             connected.conversation.clone(),
@@ -2099,24 +2090,9 @@ impl ConversationView {
             window,
             cx,
         );
-        let Some(other) = pane.read(cx).config_options_view.clone() else {
+        if !ThreadView::join_split(&root, &pane, window, cx) {
             return;
-        };
-        for options in [config, other] {
-            options.update(cx, |options, cx| options.set_split(true, window, cx));
         }
-        for view in [&root, &pane] {
-            view.update(cx, |view, _| view.split_gate = Some(gate.clone()));
-        }
-        pane.update(cx, |pane, cx| {
-            pane.secondary_pane = true;
-            let count = pane.thread.read(cx).entries().len();
-            pane.entry_view_state
-                .update(cx, |state, _| state.hidden_entries.extend(0..count));
-            pane.list_state
-                .splice_focusable(0..count, (0..count).map(|_| None));
-            pane.list_state.scroll_to_end();
-        });
         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
         // AgentPanel uses the primary view's first interaction to promote draft threads.
         cx.subscribe(
@@ -2154,31 +2130,11 @@ impl ConversationView {
         {
             return;
         }
-        if let Some(gate) = &root.read(cx).split_gate
-            && gate.sender.get() == Some(pane.entity_id())
-        {
-            gate.sender.set(None);
-        }
         self.split_views.retain(|view| view != pane);
         self.split_scroll.scroll_to_item(0);
-        if self.split_views.is_empty() {
-            root.update(cx, |root, cx| {
-                root.split_gate = None;
-                let count = root.thread.read(cx).entries().len();
-                root.entry_view_state.update(cx, |state, cx| {
-                    state.hidden_entries.clear();
-                    root.list_state.splice_focusable(
-                        0..count,
-                        (0..count).map(|index| state.entry(index)?.focus_handle(cx)),
-                    );
-                });
-                root.refresh_thread_search(window, cx);
-                cx.notify();
-                if let Some(config) = &root.config_options_view {
-                    config.update(cx, |options, cx| options.set_split(false, window, cx));
-                }
-            });
-        }
+        root.update(cx, |root, cx| {
+            root.remove_split_pane(pane.entity_id(), self.split_views.is_empty(), window, cx);
+        });
         root.read(cx)
             .message_editor
             .focus_handle(cx)
@@ -2307,17 +2263,13 @@ impl ConversationView {
                 let index = len - 1;
                 for active in self.session_views(&session_id) {
                     let view = active.read(cx);
-                    let visible = view
-                        .split_gate
-                        .as_ref()
-                        .and_then(|gate| gate.sender.get())
-                        .map_or(!view.secondary_pane, |sender| sender == active.entity_id());
+                    let visible = view.receives_entries(active.entity_id());
                     let entry_view_state = view.entry_view_state.clone();
                     let list_state = view.list_state.clone();
                     entry_view_state.update(cx, |view_state, cx| {
                         view_state.sync_entry(index, thread, window, cx);
                         if !visible {
-                            view_state.hidden_entries.insert(index);
+                            view_state.hide_entries(index..index + 1);
                             list_state.splice_focusable(index..index, [None]);
                             return;
                         }
@@ -8018,26 +7970,27 @@ pub(crate) mod tests {
         for (pane, expected) in [(&primary, vec![0, 3]), (&secondary, vec![1, 2])] {
             pane.read_with(cx, |view, cx| {
                 assert_eq!(view.thread, thread);
-                let hidden = &view.entry_view_state.read(cx).hidden_entries;
+                let state = view.entry_view_state.read(cx);
                 assert_eq!(
                     (0..count)
-                        .filter(|index| !hidden.contains(index))
+                        .filter(|index| state.is_visible(*index))
                         .collect::<Vec<_>>(),
                     expected
                 );
             });
         }
         conversation.update_in(cx, |view, window, cx| {
+            view.split_thread(window, cx);
+            let third = view.split_views.last().expect("third pane").clone();
+            let state = third.read(cx).entry_view_state.read(cx);
+            assert!((0..count).all(|index| !state.is_visible(index)));
             view.close_split(&secondary, window, cx);
+            assert_eq!(view.split_views.len(), 1);
+            assert!(!primary.read(cx).entry_view_state.read(cx).is_visible(1));
+            view.close_split(&third, window, cx);
             assert!(view.split_views.is_empty());
-            assert!(
-                primary
-                    .read(cx)
-                    .entry_view_state
-                    .read(cx)
-                    .hidden_entries
-                    .is_empty()
-            );
+            let state = primary.read(cx).entry_view_state.read(cx);
+            assert!((0..count).all(|index| state.is_visible(index)));
         });
     }
 

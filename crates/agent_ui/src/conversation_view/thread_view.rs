@@ -1,5 +1,6 @@
 use crate::{
     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+    config_options::PaneModel,
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -730,11 +731,73 @@ impl PermissionSelection {
     }
 }
 
-#[derive(Default)]
-pub(super) struct SplitGate {
-    pub(super) sender: std::cell::Cell<Option<gpui::EntityId>>,
+struct SplitGate {
+    primary: gpui::EntityId,
+    sender: std::cell::Cell<gpui::EntityId>,
     turn: futures::lock::Mutex<()>,
     cancellations: std::cell::Cell<usize>,
+}
+
+impl SplitGate {
+    fn new(primary: gpui::EntityId) -> Self {
+        Self {
+            primary,
+            sender: std::cell::Cell::new(primary),
+            turn: futures::lock::Mutex::new(()),
+            cancellations: std::cell::Cell::new(0),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        generation: usize,
+        model: Option<PaneModel>,
+        view: &WeakEntity<ThreadView>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> anyhow::Result<bool> {
+        let cancelled = || generation != self.cancellations.get();
+        if cancelled() {
+            return Ok(false);
+        }
+        let model = model.context("Missing model for split pane")?;
+        // V2 can acknowledge a prompt before the turn has actually stopped.
+        let idle = view.update(cx, |this, cx| {
+            if this.thread.read(cx).status() != ThreadStatus::Generating {
+                return None;
+            }
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let mut sender = Some(sender);
+            let subscription = cx.subscribe(
+                &this.thread,
+                move |_, thread, event: &AcpThreadEvent, cx| {
+                    if matches!(event, AcpThreadEvent::ConnectionLost) {
+                        sender.take();
+                    } else if thread.read(cx).status() != ThreadStatus::Generating
+                        && let Some(sender) = sender.take()
+                    {
+                        // Closing the pane drops the receiver.
+                        if sender.send(()).is_err() {
+                            log::debug!("Split pane closed while waiting for idle");
+                        }
+                    }
+                },
+            );
+            Some((subscription, receiver))
+        })?;
+        if let Some((_subscription, receiver)) = idle {
+            receiver.await?;
+        }
+        if cancelled() {
+            return Ok(false);
+        }
+        let status = view.read_with(cx, |view, cx| view.thread.read(cx).status())?;
+        anyhow::ensure!(
+            status == ThreadStatus::Idle,
+            "Shared thread activity is unconfirmed"
+        );
+        view.update(cx, |_, cx| model.apply(cx))?.await?;
+        Ok(!cancelled())
+    }
 }
 
 pub struct ThreadView {
@@ -784,8 +847,7 @@ pub struct ThreadView {
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
-    pub(super) secondary_pane: bool,
-    pub(super) split_gate: Option<Rc<SplitGate>>,
+    split_gate: Option<Rc<SplitGate>>,
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
     pub history_unavailable: bool,
@@ -840,6 +902,76 @@ impl Focusable for ThreadView {
 }
 
 impl ThreadView {
+    pub(super) fn join_split(
+        root: &Entity<Self>,
+        pane: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(options) = pane.read(cx).config_options_view.clone() else {
+            return false;
+        };
+        if !options.read(cx).supports_split() {
+            return false;
+        }
+        let gate = root.update(cx, |root, cx| {
+            if let Some(config) = &root.config_options_view {
+                config.update(cx, |config, cx| config.set_split(true, window, cx));
+            }
+            root.split_gate
+                .get_or_insert_with(|| Rc::new(SplitGate::new(cx.entity().entity_id())))
+                .clone()
+        });
+        options.update(cx, |config, cx| config.set_split(true, window, cx));
+        pane.update(cx, |pane, cx| {
+            pane.split_gate = Some(gate);
+            let count = pane.thread.read(cx).entries().len();
+            pane.entry_view_state
+                .update(cx, |state, _| state.hide_entries(0..count));
+            pane.list_state
+                .splice_focusable(0..count, (0..count).map(|_| None));
+            pane.list_state.scroll_to_end();
+        });
+        true
+    }
+
+    pub(super) fn receives_entries(&self, pane: gpui::EntityId) -> bool {
+        self.split_gate
+            .as_ref()
+            .is_none_or(|gate| gate.sender.get() == pane)
+    }
+
+    pub(super) fn remove_split_pane(
+        &mut self,
+        pane: gpui::EntityId,
+        last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gate) = &self.split_gate
+            && gate.sender.get() == pane
+        {
+            gate.sender.set(gate.primary);
+        }
+        if !last {
+            return;
+        }
+        self.split_gate = None;
+        let count = self.thread.read(cx).entries().len();
+        self.entry_view_state.update(cx, |state, cx| {
+            state.show_all_entries();
+            self.list_state.splice_focusable(
+                0..count,
+                (0..count).map(|index| state.entry(index)?.focus_handle(cx)),
+            );
+        });
+        if let Some(config) = &self.config_options_view {
+            config.update(cx, |config, cx| config.set_split(false, window, cx));
+        }
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.parent_session_id.is_some() {
             self.focus_handle.clone()
@@ -1314,7 +1446,11 @@ impl ThreadView {
 
         subscriptions.push(cx.observe(&message_editor, |this, editor, cx| {
             // Only the primary editor owns the session's persisted draft.
-            if this.secondary_pane {
+            if this
+                .split_gate
+                .as_ref()
+                .is_some_and(|gate| gate.primary != cx.entity().entity_id())
+            {
                 cx.notify();
                 return;
             }
@@ -1402,7 +1538,6 @@ impl ThreadView {
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
-            secondary_pane: false,
             split_gate: None,
             is_loading_contents: false,
             new_server_version_available: None,
@@ -2530,8 +2665,10 @@ impl ThreadView {
 
         self.is_loading_contents = true;
 
-        let split_gate = self.split_gate.clone();
-        let cancellation = split_gate.as_ref().map(|gate| gate.cancellations.get());
+        let split_turn = self
+            .split_gate
+            .as_ref()
+            .map(|gate| (gate.clone(), gate.cancellations.get()));
         let pane_model = self
             .config_options_view
             .as_ref()
@@ -2550,7 +2687,7 @@ impl ThreadView {
         let task = cx.spawn_in(window, async move |this, cx| {
             // ACP configuration belongs to the session. Hold the gate across both
             // model selection and submission, even while attachments resolve.
-            let _turn = if let Some(gate) = &split_gate {
+            let _turn = if let Some((gate, _)) = &split_turn {
                 Some(gate.turn.lock().await)
             } else {
                 None
@@ -2559,48 +2696,8 @@ impl ThreadView {
                 return Ok(());
             };
 
-            if let Some(model) = pane_model {
-                let prepare = async {
-                    let cancelled =
-                        || cancellation != split_gate.as_ref().map(|gate| gate.cancellations.get());
-                    if cancelled() {
-                        return Ok(false);
-                    }
-                    // V2 can acknowledge a prompt before the turn has actually stopped.
-                    let idle = this.update(cx, |this, cx| {
-                        if this.thread.read(cx).status() != ThreadStatus::Generating {
-                            return None;
-                        }
-                        let (sender, receiver) = futures::channel::oneshot::channel();
-                        let mut sender = Some(sender);
-                        let subscription = cx.subscribe(
-                            &this.thread,
-                            move |_, thread, event: &AcpThreadEvent, cx| {
-                                if matches!(event, AcpThreadEvent::ConnectionLost) {
-                                    sender.take();
-                                } else if thread.read(cx).status() != ThreadStatus::Generating
-                                    && let Some(sender) = sender.take()
-                                {
-                                    sender.send(()).ok();
-                                }
-                            },
-                        );
-                        Some((subscription, receiver))
-                    })?;
-                    if let Some((_subscription, receiver)) = idle {
-                        receiver.await?;
-                    }
-                    if cancelled() {
-                        return Ok(false);
-                    }
-                    anyhow::ensure!(
-                        thread.read_with(cx, |thread, _| thread.status() == ThreadStatus::Idle)?,
-                        "Shared thread activity is unconfirmed"
-                    );
-                    this.update(cx, |_, cx| model.apply(cx))?.await?;
-                    anyhow::Ok(!cancelled())
-                }
-                .await;
+            if let Some((gate, generation)) = &split_turn {
+                let prepare = gate.prepare(*generation, pane_model, &this, cx).await;
                 if !matches!(prepare, Ok(true)) {
                     this.update_in(cx, |this, window, cx| {
                         if this.message_editor.read(cx).is_empty(cx) {
@@ -2680,8 +2777,8 @@ impl ThreadView {
             }
 
             let turn_start_time = Instant::now();
-            if let Some(gate) = &split_gate {
-                gate.sender.set(Some(this.entity_id()));
+            if let Some((gate, _)) = &split_turn {
+                gate.sender.set(this.entity_id());
             }
             let send = thread.update(cx, |thread, cx| {
                 thread.action_log().update(cx, |action_log, cx| {
@@ -7918,13 +8015,7 @@ impl ThreadView {
             self.list_state.clone(),
             cx.processor(move |this, index: usize, window, cx| {
                 let entries = this.thread.read(cx).entries();
-                // Keep ACP indices stable for edits, tool updates and scroll targets.
-                if this
-                    .entry_view_state
-                    .read(cx)
-                    .hidden_entries
-                    .contains(&index)
-                {
+                if !this.entry_view_state.read(cx).is_visible(index) {
                     return Empty.into_any();
                 }
                 if let Some(entry) = entries.get(index) {
@@ -8358,18 +8449,7 @@ impl ThreadView {
             .unwrap_or(!is_generating);
 
         let primary = if is_turn_end && !assistant_message_is_blank {
-            let user_message_index = {
-                let hidden = &self.entry_view_state.read(cx).hidden_entries;
-                let thread = thread.read(cx);
-                thread
-                    .entries()
-                    .iter()
-                    .take(entry_ix)
-                    .enumerate()
-                    .rposition(|(index, entry)| {
-                        !hidden.contains(&index) && thread.is_user_authored_scroll_target(entry)
-                    })
-            };
+            let user_message_index = self.find_user_message((0..entry_ix).rev(), cx);
 
             v_flex()
                 .w_full()
@@ -8834,6 +8914,22 @@ impl ThreadView {
             .unwrap_or_default()
     }
 
+    fn find_user_message(
+        &self,
+        mut indices: impl Iterator<Item = usize>,
+        cx: &App,
+    ) -> Option<usize> {
+        let thread = self.thread.read(cx);
+        let state = self.entry_view_state.read(cx);
+        indices.find(|&index| {
+            state.is_visible(index)
+                && thread
+                    .entries()
+                    .get(index)
+                    .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
+        })
+    }
+
     pub(crate) fn scroll_to_user_message_index(
         &mut self,
         user_message_index: Option<usize>,
@@ -8847,14 +8943,10 @@ impl ThreadView {
 
         // Scroll to the provided user message, or fall back to the most recent one.
         // (Fallback: if no user message exists, scroll to the bottom.)
-        let hidden = &self.entry_view_state.read(cx).hidden_entries;
+        let state = self.entry_view_state.read(cx);
         if let Some(ix) = user_message_index
-            .filter(|index| !hidden.contains(index))
-            .or_else(|| {
-                entries.iter().enumerate().rposition(|(index, entry)| {
-                    !hidden.contains(&index) && thread.is_user_authored_scroll_target(entry)
-                })
-            })
+            .filter(|index| state.is_visible(*index))
+            .or_else(|| self.find_user_message((0..entries.len()).rev(), cx))
         {
             self.list_state.scroll_to(ListOffset {
                 item_ix: ix,
@@ -8967,15 +9059,8 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = self.thread.read(cx);
-        let entries = thread.entries();
         let current_ix = self.list_state.logical_scroll_top().item_ix;
-        if let Some(target_ix) = (0..current_ix).rev().find(|&i| {
-            !self.entry_view_state.read(cx).hidden_entries.contains(&i)
-                && entries
-                    .get(i)
-                    .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
-        }) {
+        if let Some(target_ix) = self.find_user_message((0..current_ix).rev(), cx) {
             self.list_state.scroll_to(ListOffset {
                 item_ix: target_ix,
                 offset_in_item: px(0.),
@@ -8990,15 +9075,10 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = self.thread.read(cx);
-        let entries = thread.entries();
         let current_ix = self.list_state.logical_scroll_top().item_ix;
-        if let Some(target_ix) = (current_ix + 1..entries.len()).find(|&i| {
-            !self.entry_view_state.read(cx).hidden_entries.contains(&i)
-                && entries
-                    .get(i)
-                    .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
-        }) {
+        if let Some(target_ix) =
+            self.find_user_message(current_ix + 1..self.thread.read(cx).entries().len(), cx)
+        {
             self.list_state.scroll_to(ListOffset {
                 item_ix: target_ix,
                 offset_in_item: px(0.),
@@ -9007,7 +9087,7 @@ impl ThreadView {
         }
     }
 
-    pub(super) fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.thread_search_visible {
             return;
         }

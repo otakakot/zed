@@ -105,22 +105,35 @@ impl PaneModel {
         })
     }
 
-    pub(crate) fn apply(&self, cx: &mut App) -> Task<anyhow::Result<()>> {
-        if Self::current(self.provider.clone()).is_some_and(|current| current.value == self.value) {
+    fn matches(&self, option: &acp::SessionConfigOption) -> bool {
+        option.config_id == self.id
+            && matches!(
+                &option.kind,
+                acp::SessionConfigKind::Select(select) if select.current_value == self.value
+            )
+    }
+
+    pub(crate) fn apply(self, cx: &mut App) -> Task<anyhow::Result<()>> {
+        if self
+            .provider
+            .config_options()
+            .iter()
+            .any(|option| self.matches(option))
+        {
             return Task::ready(Ok(()));
         }
-        let value = self.value.clone();
-        let id = self.id.clone();
         let response = self.provider.set_config_option(
-            id.clone(),
-            acp::SessionConfigOptionValue::id(value.clone()),
+            self.id.clone(),
+            acp::SessionConfigOptionValue::id(self.value.clone()),
             cx,
         );
         cx.spawn(async move |_| {
             let options = response.await?;
-            anyhow::ensure!(options.iter().any(|option| option.config_id == id
-                && matches!(&option.kind, acp::SessionConfigKind::Select(select) if select.current_value == value)),
-                "Agent did not accept model {}", value.0);
+            anyhow::ensure!(
+                options.iter().any(|option| self.matches(option)),
+                "Agent did not accept model {}",
+                self.value.0
+            );
             Ok(())
         })
     }

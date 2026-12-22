@@ -58,7 +58,7 @@ pub struct EntryViewState {
     project: WeakEntity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     entries: Vec<Entry>,
-    pub(crate) hidden_entries: HashSet<usize>,
+    hidden_entries: HashSet<usize>,
     session_capabilities: SharedSessionCapabilities,
     agent_id: AgentId,
     expanded_thinking_blocks: HashSet<(usize, usize)>,
@@ -255,6 +255,19 @@ impl EntryViewState {
             ThinkingBlockDisplay::AlwaysExpanded => (!is_user_toggled, false),
             ThinkingBlockDisplay::AlwaysCollapsed => (is_user_toggled, false),
         }
+    }
+
+    // Keep ACP indices stable for edits, tool updates and scroll targets.
+    pub(crate) fn is_visible(&self, index: usize) -> bool {
+        !self.hidden_entries.contains(&index)
+    }
+
+    pub(crate) fn hide_entries(&mut self, indices: Range<usize>) {
+        self.hidden_entries.extend(indices);
+    }
+
+    pub(crate) fn show_all_entries(&mut self) {
+        self.hidden_entries.clear();
     }
 
     pub fn entry(&self, index: usize) -> Option<&Entry> {

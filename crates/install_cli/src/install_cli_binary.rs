@@ -3,7 +3,7 @@ use anyhow::Result;
 use gpui::{AppContext as _, AsyncApp, Context, PromptLevel, Window, actions};
 use release_channel::ReleaseChannel;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use util::ResultExt;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use workspace::notifications::{DetachAndPromptErr, NotificationId};
@@ -19,24 +19,34 @@ actions!(
 
 const CANT_INSTALL_DOCS_URL: &str = "https://zed.dev/docs/macos#cant-install-cli";
 
+#[cfg(target_os = "macos")]
+async fn install_script(cx: &AsyncApp) -> Result<Option<PathBuf>> {
+    let cli_path = cx.update(|cx| cx.path_for_auxiliary_executable("cli"))?;
+    let directory = util::paths::home_dir().join(".local/bin");
+    smol::fs::create_dir_all(&directory).await?;
+    let link = directory.join("zedz");
+    match smol::fs::read_link(&link).await {
+        Ok(target) if target == cli_path => {}
+        Ok(_) => anyhow::bail!("Refusing to replace an unrelated link: {}", link.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            smol::fs::unix::symlink(&cli_path, &link).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(link))
+}
+
+#[cfg(not(target_os = "macos"))]
 /// Attempts to install the CLI symlink. Returns the installed path on success,
 /// or `None` if the user dismissed the macOS administrator authentication
 /// prompt. Returns an error if the install could not be completed, most
 /// commonly because the user is not an admin.
 async fn install_script(cx: &AsyncApp) -> Result<Option<PathBuf>> {
     let cli_path = cx.update(|cx| cx.path_for_auxiliary_executable("cli"))?;
-    if cfg!(target_os = "macos") {
-        let link = std::path::PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("Missing HOME"))?,
-        )
-        .join(".local/bin/zedz");
-        if smol::fs::read_link(&link).await.ok().as_ref() != Some(&cli_path) {
-            smol::fs::unix::symlink(&cli_path, &link).await?;
-        }
-        return Ok(Some(link));
-    }
-    let link_path = Path::new("/usr/local/bin/zed");
-    let bin_dir_path = link_path.parent().unwrap();
+    let link_path = std::path::Path::new("/usr/local/bin/zed");
+    let bin_dir_path = link_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing CLI installation directory"))?;
 
     // Don't re-create symlink if it points to the same CLI binary.
     if smol::fs::read_link(link_path).await.ok().as_ref() == Some(&cli_path) {
@@ -118,10 +128,14 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
                         |cx| {
                             cx.new(|cx| {
                                 MessageNotification::new(
-                                    "You can add `zed` to your PATH manually.",
+                                    if cfg!(target_os = "macos") {
+                                        "Check ~/.local/bin/zedz and make sure ~/.local/bin is on your PATH."
+                                    } else {
+                                        "You can add `zed` to your PATH manually."
+                                    },
                                     cx,
                                 )
-                                .with_title("Couldn't install the Zed CLI")
+                                .with_title("Couldn't install the CLI")
                                 .more_info_message("Show me how")
                                 .more_info_url(CANT_INSTALL_DOCS_URL)
                             })
@@ -140,11 +154,7 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
                     NotificationId::unique::<InstalledZedCli>(),
                     format!(
                         "Installed `{}` to {}. You can launch {} from your terminal.",
-                        if cfg!(target_os = "macos") {
-                            "zedz"
-                        } else {
-                            "zed"
-                        },
+                        path.file_name().unwrap_or_default().to_string_lossy(),
                         path.to_string_lossy(),
                         ReleaseChannel::global(cx).display_name()
                     ),

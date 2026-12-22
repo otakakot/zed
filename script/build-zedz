@@ -44,6 +44,8 @@ link = Path.home() / '.local/bin/zedz'
 cli = app / 'Contents/MacOS/cli'
 resources = Path('crates/zed/resources')
 version = re.search(r'^version = "([^"]+)"', Path('crates/zed/Cargo.toml').read_text(), re.M)[1]
+source = os.environ.get('ZEDZ_UPDATE_SOURCE', str(Path.cwd()))
+revision = os.environ.get('ZEDZ_UPDATE_REVISION', '')
 
 if app.is_symlink() or (app.exists() and
         plistlib.loads((app/'Contents/Info.plist').read_bytes()).get('CFBundleIdentifier') != bundle_id):
@@ -53,6 +55,30 @@ if install and os.path.lexists(link) and (not link.is_symlink() or os.readlink(l
 
 def run(*args):
     subprocess.run(args, check=True)
+
+def verify_update_target():
+    # A manual install or a new commit may have superseded this background build.
+    expected = os.environ.get('ZEDZ_UPDATE_INODE')
+    if not expected:
+        return
+    current = subprocess.check_output(
+        ['git', '-C', source, 'rev-parse', 'refs/heads/main'], text=True
+    ).strip()
+    if current != revision.partition(' ')[0]:
+        sys.exit('Local main changed during the build. Skipping this update.')
+    if str(app.stat().st_ino) != expected:
+        sys.exit('Zedz was replaced during the build. Skipping this update.')
+
+def build_icon(root, assets):
+    icons = root/'Zedz.iconset'
+    icons.mkdir()
+    for size in (16, 32, 128, 256, 512):
+        for scale in (1, 2):
+            pixels = str(size * scale)
+            suffix = '@2x' if scale == 2 else ''
+            run('/usr/bin/sips', '-z', pixels, pixels, resources/'app-icon-dev@2x.png',
+                '--out', icons/f'icon_{size}x{size}{suffix}.png')
+    run('iconutil', '-c', 'icns', icons, '-o', assets/'Zedz.icns')
 
 with tempfile.TemporaryDirectory(prefix='.zedz-build-', dir=destination) as temp:
     root = Path(temp)
@@ -64,22 +90,13 @@ with tempfile.TemporaryDirectory(prefix='.zedz-build-', dir=destination) as temp
     assets.mkdir()
     if install:
         shutil.copy2('script/update-zedz', assets/'update-zedz')
-        source = os.environ.get('ZEDZ_UPDATE_SOURCE', str(Path.cwd()))
         (assets/'update-source').write_text(source)
-        (assets/'update-revision').write_text(os.environ.get('ZEDZ_UPDATE_REVISION', ''))
+        (assets/'update-revision').write_text(revision)
     for name in ('zedz', 'cli'):
         shutil.copy2(out/name, binaries/name)
         run('codesign', '--force', '--sign', '-', binaries/name)
 
-    icons = root/'Zedz.iconset'
-    icons.mkdir()
-    for size in (16, 32, 128, 256, 512):
-        for scale in (1, 2):
-            pixels = str(size * scale)
-            suffix = '@2x' if scale == 2 else ''
-            run('/usr/bin/sips', '-z', pixels, pixels, resources/'app-icon-dev@2x.png',
-                '--out', icons/f'icon_{size}x{size}{suffix}.png')
-    run('iconutil', '-c', 'icns', icons, '-o', assets/'Zedz.icns')
+    build_icon(root, assets)
     shutil.copy2(resources/'Document.icns', assets)
     for license_file in ['LICENSE-GPL', 'LICENSE-APACHE']:
         shutil.copy2(license_file, assets)
@@ -100,15 +117,7 @@ with tempfile.TemporaryDirectory(prefix='.zedz-build-', dir=destination) as temp
     run(binaries/'cli', '--version')
 
     previous = root/'previous.app'
-    expected = os.environ.get('ZEDZ_UPDATE_INODE')
-    if expected:
-        current = subprocess.check_output(
-            ['git', '-C', source, 'rev-parse', 'refs/heads/main'], text=True
-        ).strip()
-        if current != os.environ['ZEDZ_UPDATE_REVISION'].split()[0]:
-            sys.exit('Local main changed during the build. Skipping this update.')
-    if expected and str(app.stat().st_ino) != expected:
-        sys.exit('Zedz was replaced during the build. Skipping this update.')
+    verify_update_target()
     if app.exists():
         app.rename(previous)
     try:
