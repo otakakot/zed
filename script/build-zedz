@@ -24,6 +24,9 @@ if ! command -v cmake >/dev/null; then
     export PATH="$tools/cmake/data/bin:$PATH"
 fi
 
+if [[ -n "${ZEDZ_UPDATE_REVISION:-}" ]]; then
+    cargo test --locked -p agent_ui --lib -- shared_thread_pane thread_search scroll_to_user_message
+fi
 cargo build --locked -p zed --bin zedz --features gpui_platform/runtime_shaders,util/debug-embed
 cargo build --locked -p cli --bin cli --features no-bundled-uninstall
 destination="$out"
@@ -59,6 +62,11 @@ with tempfile.TemporaryDirectory(prefix='.zedz-build-', dir=destination) as temp
     assets = contents/'Resources'
     binaries.mkdir(parents=True)
     assets.mkdir()
+    if install:
+        shutil.copy2('script/update-zedz', assets/'update-zedz')
+        source = os.environ.get('ZEDZ_UPDATE_SOURCE', str(Path.cwd()))
+        (assets/'update-source').write_text(source)
+        (assets/'update-revision').write_text(os.environ.get('ZEDZ_UPDATE_REVISION', ''))
     for name in ('zedz', 'cli'):
         shutil.copy2(out/name, binaries/name)
         run('codesign', '--force', '--sign', '-', binaries/name)
@@ -92,6 +100,15 @@ with tempfile.TemporaryDirectory(prefix='.zedz-build-', dir=destination) as temp
     run(binaries/'cli', '--version')
 
     previous = root/'previous.app'
+    expected = os.environ.get('ZEDZ_UPDATE_INODE')
+    if expected:
+        current = subprocess.check_output(
+            ['git', '-C', source, 'rev-parse', 'refs/heads/main'], text=True
+        ).strip()
+        if current != os.environ['ZEDZ_UPDATE_REVISION'].split()[0]:
+            sys.exit('Local main changed during the build. Skipping this update.')
+    if expected and str(app.stat().st_ino) != expected:
+        sys.exit('Zedz was replaced during the build. Skipping this update.')
     if app.exists():
         app.rename(previous)
     try:

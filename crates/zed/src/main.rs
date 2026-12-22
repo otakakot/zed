@@ -645,6 +645,9 @@ fn main() {
         AppState::set_global(app_state.clone(), cx);
 
         watcher_debug::init(app_state.clone(), cx);
+        #[cfg(target_os = "macos")]
+        cx.background_spawn(check_zedz_update())
+            .detach_and_log_err(cx);
         auto_update::init(client.clone(), cx);
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
@@ -2332,6 +2335,25 @@ fn prewarm_fonts(cx: &mut App) {
         text_system.prewarm_fonts(&fonts);
     })
     .detach();
+}
+
+#[cfg(target_os = "macos")]
+async fn check_zedz_update() -> Result<()> {
+    let contents = paths::home_dir().join("Applications/Zedz.app/Contents");
+    if std::env::current_exe()? != contents.join("MacOS/zedz") {
+        return Ok(());
+    }
+    let status = smol::process::Command::new("/usr/bin/python3")
+        .arg("-I")
+        .arg(contents.join("Resources/update-zedz"))
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await?;
+    anyhow::ensure!(
+        status.success(),
+        "Zedz update failed ({status}), see ~/Library/Logs/Zedz/update.log"
+    );
+    Ok(())
 }
 
 /// Spawns a background task to load the user themes from the themes directory.

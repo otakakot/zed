@@ -1,0 +1,111 @@
+#!/usr/bin/python3
+import datetime
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import traceback
+
+UPSTREAM = "https://github.com/zed-industries/zed.git"
+APP = Path.home() / "Applications/Zedz.app"
+RESOURCES = APP / "Contents/Resources"
+STATE = Path.home() / "Library/Application Support/Zedz/updates"
+LOG = Path.home() / "Library/Logs/Zedz/update.log"
+
+
+def notify(message):
+    subprocess.run([
+        "/usr/bin/osascript", "-e",
+        'on run argv\n display notification (item 1 of argv) with title "Zedz"\nend run',
+        message,
+    ], check=False)
+
+
+def git(directory, *args):
+    return subprocess.check_output(
+        ["git", "-C", directory, *args], text=True
+    ).strip()
+
+
+def update():
+    source = Path((RESOURCES / "update-source").read_text())
+    inode = APP.stat().st_ino
+    base = git(source, "rev-parse", "--verify", "refs/heads/main")
+    # Keep FETCH_HEAD and the developer's remote-tracking branches untouched.
+    git(source, "fetch", "--no-tags", "--no-write-fetch-head", UPSTREAM,
+        "refs/heads/main:refs/zedz/upstream")
+    upstream = git(source, "rev-parse", "refs/zedz/upstream")
+    revision = f"{base} {upstream}"
+    print("Local and upstream commits:", revision, flush=True)
+    if (RESOURCES / "update-revision").read_text() == revision or git(
+        source, "merge-base", base, upstream
+    ) == upstream:
+        print("Already up to date.")
+        return
+
+    cache = Path.home() / "Library/Caches/Zedz"
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as temp:
+        work = Path(temp) / "source"
+        git(source, "worktree", "add", "--detach", work, base)
+        try:
+            merge = subprocess.run([
+                "git", "-C", work, "-c", "user.name=Zedz", "-c", "user.email=zedz@localhost",
+                "merge", "--no-commit", "--no-ff", upstream,
+            ])
+            if merge.returncode:
+                if git(work, "diff", "--name-only", "--diff-filter=U"):
+                    raise RuntimeError("上流とのマージで競合が発生しました。")
+                merge.check_returncode()
+
+            if not (work / "script/update-zedz").is_file():
+                raise RuntimeError("ローカルの main に更新処理が含まれていません。")
+            os.environ.update(CARGO_TARGET_DIR=str(cache / "update-target"),
+                              CARGO_PROFILE_TEST_DEBUG="0", CARGO_BUILD_JOBS="2",
+                              CARGO_INCREMENTAL="0")
+            subprocess.run(["./script/build-zedz", "--install"], cwd=work, check=True,
+                           env=dict(os.environ, ZEDZ_UPDATE_SOURCE=str(source),
+                                    ZEDZ_UPDATE_INODE=str(inode), ZEDZ_UPDATE_REVISION=revision))
+        finally:
+            git(source, "worktree", "remove", "--force", work)
+    notify("更新が完了しました。次回の起動時に反映されます。")
+
+
+def main():
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        stamp = STATE / "last-check"
+        today = datetime.date.today().isoformat()
+        if stamp.exists() and stamp.read_text() == today:
+            return
+
+        with LOG.open("a") as log:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+        print(datetime.datetime.now().isoformat(), flush=True)
+        stamp.write_text(today)
+        try:
+            os.nice(10)
+        except PermissionError as error:
+            print(f"Cannot lower scheduling priority: {error}", flush=True)
+        os.environ["PATH"] = f'{Path.home()}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:' + os.environ["PATH"]
+        os.environ["GIT_TERMINAL_PROMPT"] = "0"
+        try:
+            update()
+        except Exception as error:
+            traceback.print_exc()
+            reason = str(error) if isinstance(error, RuntimeError) else "更新に失敗しました。"
+            notify(reason + " ~/Library/Logs/Zedz/update.log を確認してください。")
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
