@@ -11,6 +11,10 @@ esac
 [[ $(uname -s) == Darwin ]] || { echo "Requires macOS" >&2; exit 1; }
 if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
     export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+    # GUI launches may inherit SDKROOT from Command Line Tools instead of Xcode.
+    unset SDKROOT
+    SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+    export SDKROOT
 fi
 export ZED_RELEASE_CHANNEL=dev CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -24,11 +28,21 @@ if ! command -v cmake >/dev/null; then
     export PATH="$tools/cmake/data/bin:$PATH"
 fi
 
+report_stage() {
+    if [[ -n "${ZEDZ_UPDATE_REVISION:-}" ]]; then
+        printf '::zedz-stage::%s\n' "$1"
+    fi
+}
+
 if [[ -n "${ZEDZ_UPDATE_REVISION:-}" ]]; then
+    report_stage "テストのビルド"
     cargo test --locked -p agent_ui --lib -- shared_thread_pane thread_search scroll_to_user_message
 fi
+report_stage "アプリのビルド"
 cargo build --locked -p zed --bin zedz --features gpui_platform/runtime_shaders,util/debug-embed
+report_stage "CLI のビルド"
 cargo build --locked -p cli --bin cli --features no-bundled-uninstall
+report_stage "パッケージ作成・署名検証"
 destination="$out"
 if $install; then destination="$HOME/Applications"; fi
 mkdir -p "$destination"

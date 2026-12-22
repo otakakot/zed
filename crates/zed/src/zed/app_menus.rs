@@ -72,6 +72,9 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("About Zedz", zed_actions::About),
+                #[cfg(target_os = "macos")]
+                MenuItem::action("Update Status…", super::UpdateStatus),
+                #[cfg(not(target_os = "macos"))]
                 MenuItem::action("Check for Updates", auto_update::Check),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Settings").items([

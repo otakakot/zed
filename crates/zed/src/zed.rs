@@ -10,6 +10,8 @@ mod open_url_modal;
 mod quick_action_bar;
 pub mod remote_debug;
 pub mod telemetry_log;
+#[cfg(target_os = "macos")]
+mod update_indicator;
 #[cfg(all(target_os = "macos", feature = "visual-tests"))]
 pub mod visual_tests;
 #[cfg(target_os = "windows")]
@@ -186,7 +188,85 @@ actions!(
     ]
 );
 
+#[cfg(target_os = "macos")]
+actions!(zedz, [UpdateStatus]);
+
+#[cfg(target_os = "macos")]
+async fn run_zedz_updater(mode: &str) -> anyhow::Result<String> {
+    let contents = paths::home_dir().join("Applications/Zedz.app/Contents");
+    if std::env::current_exe()? != contents.join("MacOS/zedz") {
+        return Ok("自動更新は ~/Applications/Zedz.app で利用できます。".into());
+    }
+    let output = smol::process::Command::new("/usr/bin/python3")
+        .arg("-I")
+        .arg(contents.join("Resources/update-zedz"))
+        .arg(mode)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await?;
+    let message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    anyhow::ensure!(
+        output.status.success(),
+        "{message} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(message)
+}
+
+#[cfg(target_os = "macos")]
+fn show_zedz_update_status(
+    _: &mut Workspace,
+    _: &UpdateStatus,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    cx.spawn_in(window, async move |workspace, cx| {
+        let mut mode = "--status";
+        loop {
+            if mode != "--status" {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<UpdateStatus>(),
+                            "バックグラウンドで更新を確認中です。進捗は Update Status で確認できます。",
+                        ),
+                        cx,
+                    );
+                })?;
+            }
+            let (level, message) = match run_zedz_updater(mode).await {
+                Ok(message) => (PromptLevel::Info, message),
+                Err(error) => (
+                    PromptLevel::Warning,
+                    format!("更新処理に失敗しました。{error}"),
+                ),
+            };
+            match cx
+                .prompt(
+                    level,
+                    "Zedz Update Status",
+                    Some(&message),
+                    &["Close", "Check Now", "Update Now"],
+                )
+                .await?
+            {
+                1 => mode = "--check",
+                2 => mode = "--manual",
+                _ => break,
+            }
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
 pub fn init(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    cx.background_spawn(async {
+        run_zedz_updater("--automatic").await?;
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
     #[cfg(target_os = "macos")]
     cx.on_action(|_: &Hide, cx| cx.hide());
     #[cfg(target_os = "macos")]
@@ -545,6 +625,12 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     })
     .detach();
 
+    #[cfg(target_os = "macos")]
+    let update_indicator = cx.new(|cx| {
+        let path = paths::home_dir().join("Library/Application Support/Zedz/updates/status.json");
+        update_indicator::UpdateIndicator::new(app_state.fs.clone(), path, cx)
+    });
+
     cx.observe_new(move |workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {
             return;
@@ -636,6 +722,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_left_item(git_blame_status, window, cx);
             status_bar.add_left_item(merge_conflict_indicator, window, cx);
             status_bar.add_left_item(activity_indicator, window, cx);
+            #[cfg(target_os = "macos")]
+            status_bar.add_right_item(update_indicator.clone(), window, cx);
             status_bar.add_right_item(edit_prediction_ui, window, cx);
             status_bar.add_right_item(active_buffer_encoding, window, cx);
             status_bar.add_right_item(active_buffer_language, window, cx);
@@ -913,6 +1001,8 @@ fn register_actions(
     _: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    #[cfg(target_os = "macos")]
+    workspace.register_action(show_zedz_update_status);
     workspace
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
         .register_action(|_, _: &OpenStatusPage, _, cx| cx.open_url(STATUS_URL))

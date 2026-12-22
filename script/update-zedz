@@ -2,11 +2,12 @@
 from contextlib import contextmanager
 import datetime
 import fcntl
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+import re
 import traceback
 
 CACHE = Path.home() / "Library/Caches/Zedz"
@@ -15,6 +16,7 @@ UPSTREAM = "https://github.com/zed-industries/zed.git"
 APP = Path.home() / "Applications/Zedz.app"
 RESOURCES = APP / "Contents/Resources"
 STATE = Path.home() / "Library/Application Support/Zedz/updates"
+STATUS = STATE / "status.json"
 LOG = Path.home() / "Library/Logs/Zedz/update.log"
 
 
@@ -41,16 +43,41 @@ def fetch_upstream(source):
     return git(source, "rev-parse", UPSTREAM_REF)
 
 
+def needs_build(source, base, upstream, installed):
+    if installed == f"{base} {upstream}":
+        return False
+    previous = git(source, "merge-base", base, upstream)
+    installed_base, _, installed_upstream = installed.partition(" ")
+    if installed_base == base and re.fullmatch(r"[0-9a-f]{40}", installed_upstream):
+        previous = installed_upstream
+    # A rename out of an ignored directory must still count as an application change.
+    changes = git(source, "diff", "--no-renames", "--name-only", "-z", previous, upstream, "--",
+                  ".", ":(exclude,top).github/workflows/**", ":(exclude,top)docs/**",
+                  ":(exclude,top)README.md", ":(exclude,top)CONTRIBUTING.md",
+                  ":(exclude,top)AGENTS.md")
+    return bool(changes)
+
+
 @contextmanager
-def temporary_worktree(source, base):
+def update_worktree(source, base):
     CACHE.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=CACHE) as temp:
-        work = Path(temp) / "source"
+    work = CACHE / "update-source"
+    # Stable paths and mtimes let Cargo reuse unchanged workspace crates.
+    if work.exists():
+        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (work.is_symlink() or not (work / ".git").is_file()
+                or git(work, *common) != git(source, *common)
+                or git(work, "branch", "--show-current")
+                or git(work, "status", "--porcelain")):
+            raise RuntimeError(f"更新用の作業場所を安全に再利用できません: {work}")
+        git(work, "checkout", "--detach", base)
+    else:
         git(source, "worktree", "add", "--detach", work, base)
-        try:
-            yield work
-        finally:
-            git(source, "worktree", "remove", "--force", work)
+    try:
+        yield work
+    finally:
+        if Path(git(work, "rev-parse", "--absolute-git-dir"), "MERGE_HEAD").exists():
+            git(work, "merge", "--abort")
 
 
 def merge_upstream(work, upstream):
@@ -65,7 +92,69 @@ def merge_upstream(work, upstream):
         raise
 
 
-def update():
+def save_report(data):
+    temporary = STATUS.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False))
+    temporary.replace(STATUS)
+
+
+def record(phase, message, progress=None):
+    data = dict(phase=phase, message=message,
+                time=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+    if progress is not None:
+        data["progress"] = progress
+    save_report(data)
+    print(data["time"], message, flush=True)
+
+
+def status(busy):
+    if not STATUS.exists():
+        return "更新処理を実行中です。" if busy else "更新状況は未確認です。Check Now で確認できます。"
+    data = json.loads(STATUS.read_text())
+    active = data["phase"] in ("checking", "merging", "building")
+    if active and not busy:
+        # The lock was released without a final report. Clear the stale progress icon too.
+        data.update(phase="failed", message="前回の更新処理が中断されました。再試行できます。")
+        save_report(data)
+    if busy and not active:
+        return "更新処理を実行中です。"
+    return f"{data['message']}\n{data['time']}"
+
+
+def build_and_install(work, environment):
+    environment.update(CARGO_TERM_PROGRESS_WHEN="always", CARGO_TERM_PROGRESS_WIDTH="100",
+                       CARGO_TERM_COLOR="never")
+    stage = "ビルド準備"
+    last_percent = None
+    record("building", stage)
+    command = ["./script/build-zedz", "--install"]
+    with subprocess.Popen(command, cwd=work, env=environment, stderr=subprocess.STDOUT,
+                          stdout=subprocess.PIPE, text=True, errors="replace") as process:
+        for line in process.stdout:
+            if line.startswith("::zedz-stage::"):
+                stage = line.removeprefix("::zedz-stage::").strip()
+                last_percent = None
+                record("building", stage)
+                continue
+            # Cargo reports compiled units per invocation, not elapsed time or total work.
+            match = re.match(r"\s*Building\s+\[.*?\]\s+(\d+)/(\d+)", line)
+            if match:
+                done, total = map(int, match.groups())
+                if total and 0 <= done <= total:
+                    percent = done * 100 // total
+                    if percent != last_percent:
+                        record("building", f"{stage} {percent}%（{done}/{total}）", percent)
+                        last_percent = percent
+                continue
+            if line.lstrip().startswith("Running unittests"):
+                record("building", "テスト実行中")
+            print(line, end="", flush=True)
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
+
+
+def update(check_only):
+    record("checking", "上流の main を確認中です。")
     source = Path((RESOURCES / "update-source").read_text())
     inode = APP.stat().st_ino
     base = git(source, "rev-parse", "--verify", "refs/heads/main")
@@ -73,11 +162,16 @@ def update():
     revision = f"{base} {upstream}"
     print("Local and upstream commits:", revision, flush=True)
     installed = (RESOURCES / "update-revision").read_text()
-    if installed == revision or git(source, "merge-base", base, upstream) == upstream:
-        print("Already up to date.")
+    if not needs_build(source, base, upstream, installed):
+        record("current", f"アプリの更新はありません（{upstream[:10]}）。")
         return
 
-    with temporary_worktree(source, base) as work:
+    if check_only:
+        record("available", f"上流の更新があります（{upstream[:10]}）。Update Now で適用できます。")
+        return
+
+    record("merging", f"上流の変更（{upstream[:10]}）を統合中です。")
+    with update_worktree(source, base) as work:
         merge_upstream(work, upstream)
         if not (work / "script/update-zedz").is_file():
             raise RuntimeError("ローカルの main に更新処理が含まれていません。")
@@ -91,42 +185,68 @@ def update():
             ZEDZ_UPDATE_INODE=str(inode),
             ZEDZ_UPDATE_REVISION=revision,
         )
-        subprocess.run(["./script/build-zedz", "--install"], cwd=work, check=True, env=environment)
-    notify("更新が完了しました。次回の起動時に反映されます。")
+        # /usr/bin/python3 can export the Command Line Tools SDK into the Xcode build.
+        environment.pop("SDKROOT", None)
+        build_and_install(work, environment)
+    message = f"更新をインストールしました（{upstream[:10]}）。次回の起動時に反映されます。"
+    record("installed", message)
+    notify(message)
+
+
+def run_update(mode):
+    stamp = STATE / "last-check"
+    today = datetime.date.today().isoformat()
+    if mode == "--automatic" and stamp.exists() and stamp.read_text() == today:
+        status(busy=False)
+        return 0
+
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+    if mode != "--check":
+        stamp.write_text(today)
+    try:
+        os.nice(10)
+    except PermissionError as error:
+        print(f"Cannot lower scheduling priority: {error}", flush=True)
+    os.environ["PATH"] = f'{Path.home()}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:' + os.environ["PATH"]
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        update(check_only=mode == "--check")
+    except Exception as error:
+        traceback.print_exc()
+        reason = str(error) if isinstance(error, RuntimeError) else "更新処理に失敗しました。"
+        message = reason + " 詳細は ~/Library/Logs/Zedz/update.log を確認してください。"
+        record("failed", message)
+        if mode != "--check":
+            notify(message)
+        return 1
+    return 0
 
 
 def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--automatic"
+    if len(sys.argv) > 2 or mode not in ("--automatic", "--status", "--check", "--manual"):
+        sys.exit("Usage: update-zedz [--automatic | --status | --check | --manual]")
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
-    LOG.parent.mkdir(parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
-        stamp = STATE / "last-check"
-        today = datetime.date.today().isoformat()
-        if stamp.exists() and stamp.read_text() == today:
-            return
+            print(status(busy=True))
+            return 0
+        if mode == "--status":
+            print(status(busy=False))
+            return 0
 
-        with LOG.open("a") as log:
-            os.dup2(log.fileno(), 1)
-            os.dup2(log.fileno(), 2)
-        print(datetime.datetime.now().isoformat(), flush=True)
-        stamp.write_text(today)
-        try:
-            os.nice(10)
-        except PermissionError as error:
-            print(f"Cannot lower scheduling priority: {error}", flush=True)
-        os.environ["PATH"] = f'{Path.home()}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:' + os.environ["PATH"]
-        os.environ["GIT_TERMINAL_PROMPT"] = "0"
-        try:
-            update()
-        except Exception as error:
-            traceback.print_exc()
-            reason = str(error) if isinstance(error, RuntimeError) else "更新に失敗しました。"
-            notify(reason + " ~/Library/Logs/Zedz/update.log を確認してください。")
-            return 1
+        # Keep the command response separate from the build log.
+        with os.fdopen(os.dup(1), "w") as output:
+            result = run_update(mode)
+            if mode != "--automatic" or result:
+                print(status(busy=False), file=output)
+            return result
 
 
 if __name__ == "__main__":
