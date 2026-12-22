@@ -136,6 +136,14 @@ Other entities can then register a callback to handle these events by doing `cx.
 
 - Use `./script/clippy` instead of `cargo clippy`
 
+# Commit attribution
+
+When a commit includes changes implemented by Codex, credit Codex as a co-author. Leave a blank line before the trailer block at the end of the commit message and include the following line exactly once.
+
+```text
+Co-authored-by: Codex <noreply@openai.com>
+```
+
 # Pull request hygiene
 
 When an agent opens or updates a pull request, it must:
