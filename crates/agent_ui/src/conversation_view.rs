@@ -825,6 +825,8 @@ pub enum AcpServerViewEvent {
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
 pub struct ConversationView {
+    split_views: Vec<Entity<ThreadView>>,
+    split_scroll: ScrollHandle,
     agent: Rc<dyn AgentServer>,
     connection_store: Entity<AgentConnectionStore>,
     connection_key: Agent,
@@ -1176,6 +1178,8 @@ impl ConversationView {
                 ExistingSession::ById(id) => id.clone(),
                 ExistingSession::Active(thread) => thread.read(cx).session_id().clone(),
             }),
+            split_views: Vec::new(),
+            split_scroll: ScrollHandle::new(),
             server_state: Self::initial_state(
                 agent,
                 connection_store,
@@ -1231,6 +1235,7 @@ impl ConversationView {
             self.request_elicitation_form_states.clear();
         }
 
+        self.split_views.clear();
         self.server_state = state;
         cx.emit(StateChange);
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
@@ -1799,10 +1804,15 @@ impl ConversationView {
                 });
         }
 
-        let subscriptions = vec![
-            cx.subscribe_in(&thread, window, Self::handle_thread_event),
-            cx.observe(&action_log, |_, _, cx| cx.notify()),
-        ];
+        let mut subscriptions = vec![cx.observe(&action_log, |_, _, cx| cx.notify())];
+        // The conversation owns a single event subscription per session. Duplicate
+        // subscriptions would splice every streamed entry into each list twice.
+        if !self
+            .thread_view(&session_id)
+            .is_some_and(|view| view.read(cx).thread == thread)
+        {
+            subscriptions.push(cx.subscribe_in(&thread, window, Self::handle_thread_event));
+        }
 
         // Deferred because this view is only added to `threads` after it is built.
         if thread.read(cx).subagents().next().is_some()
@@ -2043,6 +2053,187 @@ impl ConversationView {
         matches!(self.server_state, ServerState::Loading { .. })
     }
 
+    fn session_views(&self, session: &acp_v2::SessionId) -> Vec<Entity<ThreadView>> {
+        let mut views: Vec<_> = self.thread_view(session).into_iter().collect();
+        if self.root_session_id.as_ref() == Some(session) {
+            views.extend(self.split_views.iter().cloned());
+        }
+        views
+    }
+
+    pub(crate) fn can_split_thread(&self, cx: &App) -> bool {
+        let Some(root) = self.root_thread_view() else {
+            return false;
+        };
+        self.active_thread() == Some(&root)
+            && root
+                .read(cx)
+                .config_options_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).supports_split())
+    }
+
+    pub(crate) fn split_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root_thread_view() else {
+            return;
+        };
+        let Some(connected) = self.as_connected() else {
+            return;
+        };
+        let primary = root.read(cx);
+        let Some(config) = primary.config_options_view.clone() else {
+            return;
+        };
+        if !config.read(cx).supports_split() {
+            return;
+        }
+        let gate = primary.split_gate.clone().unwrap_or_default();
+        let pane = self.new_thread_view(
+            primary.thread.clone(),
+            connected.conversation.clone(),
+            primary.history_unavailable,
+            Some(AgentInitialContent::ContentBlock {
+                blocks: Vec::new(),
+                auto_submit: false,
+            }),
+            window,
+            cx,
+        );
+        let Some(other) = pane.read(cx).config_options_view.clone() else {
+            return;
+        };
+        for options in [config, other] {
+            options.update(cx, |options, cx| options.set_split(true, window, cx));
+        }
+        for view in [&root, &pane] {
+            view.update(cx, |view, _| view.split_gate = Some(gate.clone()));
+        }
+        pane.update(cx, |pane, cx| {
+            pane.secondary_pane = true;
+            let count = pane.thread.read(cx).entries().len();
+            pane.entry_view_state
+                .update(cx, |state, _| state.hidden_entries.extend(0..count));
+            pane.list_state
+                .splice_focusable(0..count, (0..count).map(|_| None));
+            pane.list_state.scroll_to_end();
+        });
+        cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+        // AgentPanel uses the primary view's first interaction to promote draft threads.
+        cx.subscribe(
+            &pane,
+            |this, _, event: &AcpThreadViewEvent, cx| match event {
+                AcpThreadViewEvent::Interacted => {
+                    if let Some(root) = this.root_thread_view() {
+                        root.update(cx, |_, cx| cx.emit(AcpThreadViewEvent::Interacted));
+                    }
+                }
+            },
+        )
+        .detach();
+        pane.read(cx)
+            .message_editor
+            .focus_handle(cx)
+            .focus(window, cx);
+        self.split_views.push(pane);
+        self.split_scroll.scroll_to_item(self.split_views.len());
+        cx.notify();
+    }
+
+    fn close_split(
+        &mut self,
+        pane: &Entity<ThreadView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root_thread_view() else {
+            return;
+        };
+        if pane.read(cx).is_loading_contents
+            || pane.read(cx).has_queued_messages()
+            || !pane.read(cx).message_editor.read(cx).is_empty(cx)
+        {
+            return;
+        }
+        if let Some(gate) = &root.read(cx).split_gate
+            && gate.sender.get() == Some(pane.entity_id())
+        {
+            gate.sender.set(None);
+        }
+        self.split_views.retain(|view| view != pane);
+        self.split_scroll.scroll_to_item(0);
+        if self.split_views.is_empty() {
+            root.update(cx, |root, cx| {
+                root.split_gate = None;
+                let count = root.thread.read(cx).entries().len();
+                root.entry_view_state.update(cx, |state, cx| {
+                    state.hidden_entries.clear();
+                    root.list_state.splice_focusable(
+                        0..count,
+                        (0..count).map(|index| state.entry(index)?.focus_handle(cx)),
+                    );
+                });
+                root.refresh_thread_search(window, cx);
+                cx.notify();
+                if let Some(config) = &root.config_options_view {
+                    config.update(cx, |options, cx| options.set_split(false, window, cx));
+                }
+            });
+        }
+        root.read(cx)
+            .message_editor
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn render_panes(&self, root: &Entity<ThreadView>, cx: &Context<Self>) -> AnyElement {
+        if self.split_views.is_empty() || self.root_thread_view().as_ref() != Some(root) {
+            return root.clone().into_any_element();
+        }
+        let mut panes = h_flex()
+            .id("shared-agent-panes")
+            .size_full()
+            .track_scroll(&self.split_scroll)
+            .overflow_x_scroll();
+        for (index, view) in std::iter::once(root).chain(&self.split_views).enumerate() {
+            let pane = view.clone();
+            let mut toolbar = h_flex().justify_between().px_2().h_6().flex_none().child(
+                Label::new(format!("Pane {}", index + 1))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
+            if index != 0 {
+                let busy = pane.read(cx).is_loading_contents
+                    || pane.read(cx).has_queued_messages()
+                    || !pane.read(cx).message_editor.read(cx).is_empty(cx);
+                toolbar = toolbar.child(
+                    IconButton::new(("close-thread-pane", index), IconName::Close)
+                        .disabled(busy)
+                        .tooltip(Tooltip::text(if busy {
+                            "Send or clear pending input before closing"
+                        } else {
+                            "Close Thread Pane"
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_split(&pane, window, cx)
+                        })),
+                );
+            }
+            panes = panes.child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(300.))
+                    .when(index > 0, |pane| {
+                        pane.border_l_1().border_color(cx.theme().colors().border)
+                    })
+                    .child(toolbar)
+                    .child(div().flex_1().min_h_0().w_full().child(view.clone())),
+            );
+        }
+        panes.into_any_element()
+    }
+
     fn send_queued_after_confirmed_idle(
         &mut self,
         window: &mut Window,
@@ -2091,7 +2282,7 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::StatusChanged => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     active.update(cx, |active, cx| {
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
@@ -2100,7 +2291,7 @@ impl ConversationView {
                 self.dismiss_notification_if_resumed(false, cx);
             }
             AcpThreadEvent::SubmissionUpdated(submission_id) => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     let is_latest = thread.read(cx).latest_submission_id() == Some(*submission_id);
                     active.update(cx, |active, cx| {
                         if is_latest {
@@ -2114,11 +2305,22 @@ impl ConversationView {
             AcpThreadEvent::NewEntry => {
                 let len = thread.read(cx).entries().len();
                 let index = len - 1;
-                if let Some(active) = self.thread_view(&session_id) {
-                    let entry_view_state = active.read(cx).entry_view_state.clone();
-                    let list_state = active.read(cx).list_state.clone();
+                for active in self.session_views(&session_id) {
+                    let view = active.read(cx);
+                    let visible = view
+                        .split_gate
+                        .as_ref()
+                        .and_then(|gate| gate.sender.get())
+                        .map_or(!view.secondary_pane, |sender| sender == active.entity_id());
+                    let entry_view_state = view.entry_view_state.clone();
+                    let list_state = view.list_state.clone();
                     entry_view_state.update(cx, |view_state, cx| {
                         view_state.sync_entry(index, thread, window, cx);
+                        if !visible {
+                            view_state.hidden_entries.insert(index);
+                            list_state.splice_focusable(index..index, [None]);
+                            return;
+                        }
                         list_state.splice_focusable(
                             index..index,
                             [view_state
@@ -2134,7 +2336,7 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::EntryUpdated(index) => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     let entry_view_state = active.read(cx).entry_view_state.clone();
                     let list_state = active.read(cx).list_state.clone();
                     entry_view_state.update(cx, |view_state, cx| {
@@ -2155,7 +2357,7 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::EntriesRemoved(range) => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     let entry_view_state = active.read(cx).entry_view_state.clone();
                     let list_state = active.read(cx).list_state.clone();
                     entry_view_state.update(cx, |view_state, _cx| view_state.remove(range.clone()));
@@ -2190,7 +2392,7 @@ impl ConversationView {
                 self.dismiss_notification_if_resumed(true, cx);
             }
             AcpThreadEvent::Retry(retry) => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     active.update(cx, |active, _cx| {
                         active.thread_retry_status = Some(retry.clone());
                     });
@@ -2216,7 +2418,7 @@ impl ConversationView {
                 if !is_subagent {
                     self.dismiss_notification_if_resumed(true, cx);
                 }
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     let is_generating =
                         matches!(thread.read(cx).status(), ThreadStatus::Generating);
                     active.update(cx, |active, cx| {
@@ -2242,7 +2444,7 @@ impl ConversationView {
                 if *stop_reason == Some(acp_v2::StopReason::MaxTokens)
                     && thread.read(cx).uses_reported_activity()
                 {
-                    if let Some(active) = self.thread_view(&session_id) {
+                    for active in self.session_views(&session_id) {
                         active.update(cx, |active, cx| {
                             active.message_queue.pause();
                             active
@@ -2261,7 +2463,7 @@ impl ConversationView {
                 if *stop_reason == Some(acp_v2::StopReason::Refusal)
                     && thread.read(cx).uses_reported_activity()
                 {
-                    if let Some(active) = self.thread_view(&session_id) {
+                    for active in self.session_views(&session_id) {
                         active.update(cx, |active, cx| {
                             active.message_queue.pause();
                             active.handle_thread_error(ThreadError::Refusal, cx);
@@ -2279,7 +2481,7 @@ impl ConversationView {
                 if let Some(acp_v2::StopReason::Error(details)) = stop_reason
                     && thread.read(cx).uses_reported_activity()
                 {
-                    if let Some(active) = self.thread_view(&session_id) {
+                    for active in self.session_views(&session_id) {
                         let error = thread
                             .read(cx)
                             .local_execution_error()
@@ -2327,8 +2529,8 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::Refusal => {
-                let error = ThreadError::Refusal;
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
+                    let error = ThreadError::Refusal;
                     active.update(cx, |active, cx| {
                         active.handle_thread_error(error, cx);
                         active.thread_retry_status.take();
@@ -2342,7 +2544,7 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::Error => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     let is_generating =
                         matches!(thread.read(cx).status(), ThreadStatus::Generating);
                     active.update(cx, |active, cx| {
@@ -2392,15 +2594,15 @@ impl ConversationView {
                     .title_override(cx)
                     .or_else(|| thread.read(cx).title())
                     .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
-                if let Some(active_thread) = self.thread_view(&session_id) {
+                for active_thread in self.session_views(&session_id) {
                     active_thread.update(cx, |active_thread, cx| {
-                        active_thread.sync_title_editor(title, window, cx);
+                        active_thread.sync_title_editor(title.clone(), window, cx);
                     });
                 }
                 cx.notify();
             }
             AcpThreadEvent::PromptCapabilitiesUpdated => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     active.update(cx, |active, _cx| {
                         active.session_capabilities.write().set_prompt_capabilities(
                             thread.read(_cx).prompt_capabilities().clone(),
@@ -2409,14 +2611,14 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::TokenUsageUpdated(update) => {
-                if let Some(active) = self.thread_view(&session_id) {
+                for active in self.session_views(&session_id) {
                     active.update(cx, |active, cx| {
                         active.update_turn_tokens(*update, cx);
                     });
                 }
             }
             AcpThreadEvent::AvailableCommandsUpdated(available_commands) => {
-                if let Some(thread_view) = self.thread_view(&session_id) {
+                for thread_view in self.session_views(&session_id) {
                     let available_skills = thread
                         .read(cx)
                         .connection()
@@ -2457,7 +2659,7 @@ impl ConversationView {
                 cx.notify();
             }
             AcpThreadEvent::NoticesUpdated => {
-                if let Some(thread_view) = self.thread_view(&session_id) {
+                for thread_view in self.session_views(&session_id) {
                     thread_view.update(cx, |_, cx| cx.notify());
                 }
             }
@@ -4108,7 +4310,7 @@ impl Render for ConversationView {
                 .into_any_element(),
             ServerState::Connected(connected) => {
                 if let Some(view) = connected.active_view() {
-                    view.clone().into_any_element()
+                    self.render_panes(view, cx)
                 } else {
                     debug_panic!("This state should never be reached");
                     div().into_any_element()
@@ -7710,6 +7912,133 @@ pub(crate) mod tests {
             queue_len, 0,
             "queued message should be auto-sent after the user re-engages"
         );
+    }
+
+    #[gpui::test]
+    async fn shared_thread_pane_serializes_models_and_separates_history(cx: &mut TestAppContext) {
+        #[derive(Clone)]
+        struct Models(Arc<Mutex<acp_v2::SessionConfigValueId>>);
+        impl acp_thread::AgentSessionConfigOptions for Models {
+            fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
+                vec![
+                    acp_v2::SessionConfigOption::select(
+                        "model",
+                        "Model",
+                        self.0.lock().clone(),
+                        vec![
+                            acp_v2::SessionConfigSelectOption::new("a", "A"),
+                            acp_v2::SessionConfigSelectOption::new("b", "B"),
+                        ],
+                    )
+                    .category(acp_v2::SessionConfigOptionCategory::Model),
+                ]
+            }
+            fn set_config_option(
+                &self,
+                _: acp_v2::SessionConfigId,
+                value: acp_v2::SessionConfigOptionValue,
+                _: &mut App,
+            ) -> Task<anyhow::Result<Vec<acp_v2::SessionConfigOption>>> {
+                if let acp_v2::SessionConfigOptionValue::Id { value } = value {
+                    *self.0.lock() = value;
+                }
+                Task::ready(Ok(self.config_options()))
+            }
+        }
+        init_test(cx);
+        let selected = Arc::new(Mutex::new(acp_v2::SessionConfigValueId::new("a")));
+        let models = Models(selected.clone());
+        let connection =
+            StubAgentConnection::new().with_config_options(move || Rc::new(models.clone()));
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let primary = active_thread(&conversation, cx);
+        let thread = primary.read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        cx.run_until_parked();
+        let secondary = conversation.update_in(cx, |view, window, cx| {
+            view.split_thread(window, cx);
+            view.split_views.first().expect("second pane").clone()
+        });
+        secondary.update_in(cx, |pane, window, cx| {
+            assert_eq!(thread, pane.thread);
+            assert!(pane.message_editor.read(cx).is_empty(cx));
+            pane.message_editor
+                .update(cx, |editor, cx| editor.set_text("second", window, cx));
+            assert!(pane.config_options_view.as_ref().expect("selector").update(
+                cx,
+                |config, cx| config.cycle_category_option(
+                    acp_v2::SessionConfigOptionCategory::Model,
+                    false,
+                    window,
+                    cx
+                )
+            ));
+        });
+        cx.run_until_parked();
+        assert_eq!(selected.lock().0.as_ref(), "a");
+        primary.update_in(cx, |view, window, cx| {
+            assert_eq!(view.message_editor.read(cx).text(cx), "first");
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+        secondary.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(selected.lock().0.as_ref(), "a");
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(selected.lock().0.as_ref(), "b");
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                    "second response".into(),
+                )),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        primary.update_in(cx, |view, window, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("third", window, cx));
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(selected.lock().0.as_ref(), "a");
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        let count = thread.read_with(cx, |thread, _| thread.entries().len());
+        assert_eq!(count, 4);
+        for (pane, expected) in [(&primary, vec![0, 3]), (&secondary, vec![1, 2])] {
+            pane.read_with(cx, |view, cx| {
+                assert_eq!(view.thread, thread);
+                let hidden = &view.entry_view_state.read(cx).hidden_entries;
+                assert_eq!(
+                    (0..count)
+                        .filter(|index| !hidden.contains(index))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            });
+        }
+        conversation.update_in(cx, |view, window, cx| {
+            view.close_split(&secondary, window, cx);
+            assert!(view.split_views.is_empty());
+            assert!(
+                primary
+                    .read(cx)
+                    .entry_view_state
+                    .read(cx)
+                    .hidden_entries
+                    .is_empty()
+            );
+        });
     }
 
     #[gpui::test]

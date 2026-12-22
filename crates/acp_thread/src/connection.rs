@@ -481,6 +481,10 @@ pub trait AgentSessionModes {
 }
 
 pub trait AgentSessionConfigOptions {
+    fn is_pane_local(&self, _id: &acp_v2::SessionConfigId) -> bool {
+        false
+    }
+
     /// Get all current config options with their state
     fn config_options(&self) -> Vec<acp_v2::SessionConfigOption>;
 
@@ -1067,6 +1071,7 @@ mod test_support {
 
     #[derive(Clone)]
     pub struct StubAgentConnection {
+        config_options: Option<Arc<dyn Fn() -> Rc<dyn AgentSessionConfigOptions> + Send + Sync>>,
         sessions: Arc<Mutex<HashMap<acp_v2::SessionId, Session>>>,
         permission_requests: HashMap<acp_v2::ToolCallId, PermissionOptions>,
         next_prompt_updates: Arc<Mutex<Vec<StubPromptUpdate>>>,
@@ -1122,6 +1127,7 @@ mod test_support {
     impl StubAgentConnection {
         pub fn new() -> Self {
             Self {
+                config_options: None,
                 next_prompt_updates: Default::default(),
                 next_prompt_response: Default::default(),
                 auth_methods: Vec::new(),
@@ -1344,6 +1350,14 @@ mod test_support {
             self
         }
 
+        pub fn with_config_options(
+            mut self,
+            options: impl Fn() -> Rc<dyn AgentSessionConfigOptions> + Send + Sync + 'static,
+        ) -> Self {
+            self.config_options = Some(Arc::new(options));
+            self
+        }
+
         pub fn with_agent_id(mut self, agent_id: AgentId) -> Self {
             self.agent_id = agent_id;
             self
@@ -1422,6 +1436,14 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn session_config_options(
+            &self,
+            _: &acp_v2::SessionId,
+            _: &App,
+        ) -> Option<Rc<dyn AgentSessionConfigOptions>> {
+            self.config_options.as_ref().map(|options| options())
+        }
+
         fn protocol_version(&self) -> Option<ProtocolVersion> {
             self.supports_receipt_submissions
                 .then_some(ProtocolVersion::V2)

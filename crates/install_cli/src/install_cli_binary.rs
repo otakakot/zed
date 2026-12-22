@@ -25,6 +25,16 @@ const CANT_INSTALL_DOCS_URL: &str = "https://zed.dev/docs/macos#cant-install-cli
 /// commonly because the user is not an admin.
 async fn install_script(cx: &AsyncApp) -> Result<Option<PathBuf>> {
     let cli_path = cx.update(|cx| cx.path_for_auxiliary_executable("cli"))?;
+    if cfg!(target_os = "macos") {
+        let link = std::path::PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("Missing HOME"))?,
+        )
+        .join(".local/bin/zedz");
+        if smol::fs::read_link(&link).await.ok().as_ref() != Some(&cli_path) {
+            smol::fs::unix::symlink(&cli_path, &link).await?;
+        }
+        return Ok(Some(link));
+    }
     let link_path = Path::new("/usr/local/bin/zed");
     let bin_dir_path = link_path.parent().unwrap();
 
@@ -129,7 +139,12 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
                 Toast::new(
                     NotificationId::unique::<InstalledZedCli>(),
                     format!(
-                        "Installed `zed` to {}. You can launch {} from your terminal.",
+                        "Installed `{}` to {}. You can launch {} from your terminal.",
+                        if cfg!(target_os = "macos") {
+                            "zedz"
+                        } else {
+                            "zed"
+                        },
                         path.to_string_lossy(),
                         ReleaseChannel::global(cx).display_name()
                     ),
@@ -137,7 +152,9 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
                 cx,
             )
         })?;
-        register_zed_scheme(cx).await.log_err();
+        if !cfg!(target_os = "macos") {
+            register_zed_scheme(cx).await.log_err();
+        }
         Ok(())
     })
     .detach_and_prompt_err("Cannot install the Zed CLI", window, cx, |_, _, _| None);

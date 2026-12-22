@@ -730,6 +730,13 @@ impl PermissionSelection {
     }
 }
 
+#[derive(Default)]
+pub(super) struct SplitGate {
+    pub(super) sender: std::cell::Cell<Option<gpui::EntityId>>,
+    turn: futures::lock::Mutex<()>,
+    cancellations: std::cell::Cell<usize>,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -777,6 +784,8 @@ pub struct ThreadView {
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
+    pub(super) secondary_pane: bool,
+    pub(super) split_gate: Option<Rc<SplitGate>>,
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
     pub history_unavailable: bool,
@@ -1304,6 +1313,11 @@ impl ThreadView {
         }
 
         subscriptions.push(cx.observe(&message_editor, |this, editor, cx| {
+            // Only the primary editor owns the session's persisted draft.
+            if this.secondary_pane {
+                cx.notify();
+                return;
+            }
             if editor.read(cx).editor().read(cx).read_only(cx) {
                 this._draft_resolve_task.take();
                 return;
@@ -1388,6 +1402,8 @@ impl ThreadView {
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
+            secondary_pane: false,
+            split_gate: None,
             is_loading_contents: false,
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
@@ -2334,7 +2350,7 @@ impl ThreadView {
             return;
         }
 
-        if is_generating {
+        if is_generating && self.split_gate.is_none() {
             cx.emit(AcpThreadViewEvent::Interacted);
             self.queue_message(message_editor, window, cx);
             return;
@@ -2514,6 +2530,12 @@ impl ThreadView {
 
         self.is_loading_contents = true;
 
+        let split_gate = self.split_gate.clone();
+        let cancellation = split_gate.as_ref().map(|gate| gate.cancellations.get());
+        let pane_model = self
+            .config_options_view
+            .as_ref()
+            .and_then(|config| config.read(cx).pane_model());
         let model_id = self.current_model_id(cx);
         let mode_id = self.current_mode_id(cx);
         let guard = cx.new(|_| ());
@@ -2526,9 +2548,74 @@ impl ThreadView {
         let side = crate::agent_sidebar_side(cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
+            // ACP configuration belongs to the session. Hold the gate across both
+            // model selection and submission, even while attachments resolve.
+            let _turn = if let Some(gate) = &split_gate {
+                Some(gate.turn.lock().await)
+            } else {
+                None
+            };
             let Some((contents, tracked_buffers)) = contents_task.await? else {
                 return Ok(());
             };
+
+            if let Some(model) = pane_model {
+                let prepare = async {
+                    let cancelled =
+                        || cancellation != split_gate.as_ref().map(|gate| gate.cancellations.get());
+                    if cancelled() {
+                        return Ok(false);
+                    }
+                    // V2 can acknowledge a prompt before the turn has actually stopped.
+                    let idle = this.update(cx, |this, cx| {
+                        if this.thread.read(cx).status() != ThreadStatus::Generating {
+                            return None;
+                        }
+                        let (sender, receiver) = futures::channel::oneshot::channel();
+                        let mut sender = Some(sender);
+                        let subscription = cx.subscribe(
+                            &this.thread,
+                            move |_, thread, event: &AcpThreadEvent, cx| {
+                                if matches!(event, AcpThreadEvent::ConnectionLost) {
+                                    sender.take();
+                                } else if thread.read(cx).status() != ThreadStatus::Generating
+                                    && let Some(sender) = sender.take()
+                                {
+                                    sender.send(()).ok();
+                                }
+                            },
+                        );
+                        Some((subscription, receiver))
+                    })?;
+                    if let Some((_subscription, receiver)) = idle {
+                        receiver.await?;
+                    }
+                    if cancelled() {
+                        return Ok(false);
+                    }
+                    anyhow::ensure!(
+                        thread.read_with(cx, |thread, _| thread.status() == ThreadStatus::Idle)?,
+                        "Shared thread activity is unconfirmed"
+                    );
+                    this.update(cx, |_, cx| model.apply(cx))?.await?;
+                    anyhow::Ok(!cancelled())
+                }
+                .await;
+                if !matches!(prepare, Ok(true)) {
+                    this.update_in(cx, |this, window, cx| {
+                        if this.message_editor.read(cx).is_empty(cx) {
+                            this.message_editor.update(cx, |editor, cx| {
+                                editor.set_source_message(contents, window, cx)
+                            });
+                        } else {
+                            this.add_to_queue(contents, tracked_buffers, window, cx);
+                            this.message_queue.pause();
+                        }
+                    })?;
+                    prepare.context("Could not prepare the shared thread")?;
+                    return Ok(());
+                }
+            }
 
             let uses_reported_activity =
                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
@@ -2593,6 +2680,9 @@ impl ThreadView {
             }
 
             let turn_start_time = Instant::now();
+            if let Some(gate) = &split_gate {
+                gate.sender.set(Some(this.entity_id()));
+            }
             let send = thread.update(cx, |thread, cx| {
                 thread.action_log().update(cx, |action_log, cx| {
                     for buffer in tracked_buffers {
@@ -2853,6 +2943,10 @@ impl ThreadView {
     }
 
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
+        if let Some(gate) = &self.split_gate {
+            gate.cancellations
+                .set(gate.cancellations.get().wrapping_add(1));
+        }
         self.thread_retry_status.take();
         self.thread_error.take();
         self.message_queue.pause();
@@ -7069,7 +7163,13 @@ impl ThreadView {
             div()
                 .id("loading-message-content")
                 .px_1()
-                .tooltip(Tooltip::text("Loading Added Context…"))
+                .tooltip(Tooltip::text(
+                    if self.split_gate.is_some() && is_generating {
+                        "Waiting for the shared thread…"
+                    } else {
+                        "Loading Added Context…"
+                    },
+                ))
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element()
         } else if (is_generating || is_unconfirmed) && is_editor_empty {
@@ -7818,6 +7918,15 @@ impl ThreadView {
             self.list_state.clone(),
             cx.processor(move |this, index: usize, window, cx| {
                 let entries = this.thread.read(cx).entries();
+                // Keep ACP indices stable for edits, tool updates and scroll targets.
+                if this
+                    .entry_view_state
+                    .read(cx)
+                    .hidden_entries
+                    .contains(&index)
+                {
+                    return Empty.into_any();
+                }
                 if let Some(entry) = entries.get(index) {
                     let rendered = this.render_entry(index, entries.len(), entry, window, cx);
                     centered_container(rendered.into_any_element()).into_any_element()
@@ -8250,12 +8359,16 @@ impl ThreadView {
 
         let primary = if is_turn_end && !assistant_message_is_blank {
             let user_message_index = {
+                let hidden = &self.entry_view_state.read(cx).hidden_entries;
                 let thread = thread.read(cx);
                 thread
                     .entries()
                     .iter()
                     .take(entry_ix)
-                    .rposition(|entry| thread.is_user_authored_scroll_target(entry))
+                    .enumerate()
+                    .rposition(|(index, entry)| {
+                        !hidden.contains(&index) && thread.is_user_authored_scroll_target(entry)
+                    })
             };
 
             v_flex()
@@ -8734,11 +8847,15 @@ impl ThreadView {
 
         // Scroll to the provided user message, or fall back to the most recent one.
         // (Fallback: if no user message exists, scroll to the bottom.)
-        if let Some(ix) = user_message_index.or_else(|| {
-            entries
-                .iter()
-                .rposition(|entry| thread.is_user_authored_scroll_target(entry))
-        }) {
+        let hidden = &self.entry_view_state.read(cx).hidden_entries;
+        if let Some(ix) = user_message_index
+            .filter(|index| !hidden.contains(index))
+            .or_else(|| {
+                entries.iter().enumerate().rposition(|(index, entry)| {
+                    !hidden.contains(&index) && thread.is_user_authored_scroll_target(entry)
+                })
+            })
+        {
             self.list_state.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: px(0.0),
@@ -8854,9 +8971,10 @@ impl ThreadView {
         let entries = thread.entries();
         let current_ix = self.list_state.logical_scroll_top().item_ix;
         if let Some(target_ix) = (0..current_ix).rev().find(|&i| {
-            entries
-                .get(i)
-                .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
+            !self.entry_view_state.read(cx).hidden_entries.contains(&i)
+                && entries
+                    .get(i)
+                    .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
         }) {
             self.list_state.scroll_to(ListOffset {
                 item_ix: target_ix,
@@ -8876,9 +8994,10 @@ impl ThreadView {
         let entries = thread.entries();
         let current_ix = self.list_state.logical_scroll_top().item_ix;
         if let Some(target_ix) = (current_ix + 1..entries.len()).find(|&i| {
-            entries
-                .get(i)
-                .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
+            !self.entry_view_state.read(cx).hidden_entries.contains(&i)
+                && entries
+                    .get(i)
+                    .is_some_and(|entry| thread.is_user_authored_scroll_target(entry))
         }) {
             self.list_state.scroll_to(ListOffset {
                 item_ix: target_ix,
@@ -8888,7 +9007,7 @@ impl ThreadView {
         }
     }
 
-    fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.thread_search_visible {
             return;
         }

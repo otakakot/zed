@@ -6307,6 +6307,21 @@ impl AgentPanel {
                 .with_handle(self.new_thread_menu_handle.clone())
                 .menu(move |window, cx| new_thread_menu_builder(window, cx));
 
+            let split_button = self
+                .visible_conversation_view()
+                .filter(|view| view.read(cx).can_split_thread(cx))
+                .map(|view| {
+                    let view = view.downgrade();
+                    IconButton::new("split-thread", IconName::Split)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Split Thread Right"))
+                        .on_click(move |_, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |view, cx| view.split_thread(window, cx));
+                            }
+                        })
+                });
+
             let sandbox_status = self
                 .active_conversation_view()
                 .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
@@ -6337,6 +6352,7 @@ impl AgentPanel {
                         .flex_none()
                         .gap_1()
                         .children(sandbox_status)
+                        .children(split_button)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),

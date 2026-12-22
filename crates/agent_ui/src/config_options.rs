@@ -83,7 +83,109 @@ fn split_config_options(
     (toolbar, options)
 }
 
+#[derive(Clone)]
+pub(crate) struct PaneModel {
+    provider: Rc<dyn AgentSessionConfigOptions>,
+    id: acp::SessionConfigId,
+    value: acp::SessionConfigValueId,
+}
+
+impl PaneModel {
+    fn current(provider: Rc<dyn AgentSessionConfigOptions>) -> Option<Self> {
+        let option = provider.config_options().into_iter().find(|option| {
+            toolbar_category(option) == Some(&acp::SessionConfigOptionCategory::Model)
+        })?;
+        let acp::SessionConfigKind::Select(select) = option.kind else {
+            return None;
+        };
+        Some(Self {
+            provider,
+            id: option.config_id,
+            value: select.current_value,
+        })
+    }
+
+    pub(crate) fn apply(&self, cx: &mut App) -> Task<anyhow::Result<()>> {
+        if Self::current(self.provider.clone()).is_some_and(|current| current.value == self.value) {
+            return Task::ready(Ok(()));
+        }
+        let value = self.value.clone();
+        let id = self.id.clone();
+        let response = self.provider.set_config_option(
+            id.clone(),
+            acp::SessionConfigOptionValue::id(value.clone()),
+            cx,
+        );
+        cx.spawn(async move |_| {
+            let options = response.await?;
+            anyhow::ensure!(options.iter().any(|option| option.config_id == id
+                && matches!(&option.kind, acp::SessionConfigKind::Select(select) if select.current_value == value)),
+                "Agent did not accept model {}", value.0);
+            Ok(())
+        })
+    }
+}
+
+struct PaneOptions {
+    model: std::cell::RefCell<PaneModel>,
+    view: gpui::WeakEntity<ConfigOptionsView>,
+}
+
+impl AgentSessionConfigOptions for PaneOptions {
+    fn is_pane_local(&self, id: &acp::SessionConfigId) -> bool {
+        self.model.borrow().id == *id
+    }
+
+    fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
+        self.model.borrow().provider.description_format()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.model.borrow().provider.is_read_only()
+    }
+
+    fn config_options(&self) -> Vec<acp::SessionConfigOption> {
+        let model = self.model.borrow();
+        let mut options = model.provider.config_options();
+        for option in &mut options {
+            if option.config_id == model.id
+                && let acp::SessionConfigKind::Select(select) = &mut option.kind
+            {
+                select.current_value = model.value.clone();
+            }
+        }
+        options
+    }
+
+    fn set_config_option(
+        &self,
+        id: acp::SessionConfigId,
+        value: acp::SessionConfigOptionValue,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<acp::SessionConfigOption>>> {
+        if !self.is_pane_local(&id) {
+            return self
+                .model
+                .borrow()
+                .provider
+                .set_config_option(id, value, cx);
+        }
+        let acp::SessionConfigOptionValue::Id { value } = value else {
+            return Task::ready(Err(anyhow::anyhow!("Expected a model ID")));
+        };
+        self.model.borrow_mut().value = value;
+        let view = self.view.clone();
+        cx.defer(move |cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |_, cx| cx.notify());
+            }
+        });
+        Task::ready(Ok(self.config_options()))
+    }
+}
+
 pub struct ConfigOptionsView {
+    pane: Option<Rc<PaneOptions>>,
     config_options: Rc<dyn AgentSessionConfigOptions>,
     selectors: Vec<Entity<ConfigOptionSelector>>,
     has_overflow: bool,
@@ -94,6 +196,31 @@ pub struct ConfigOptionsView {
 }
 
 impl ConfigOptionsView {
+    pub(crate) fn supports_split(&self) -> bool {
+        !self.is_read_only() && PaneModel::current(self.config_options.clone()).is_some()
+    }
+
+    pub(crate) fn set_split(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.is_some() == enabled {
+            return;
+        }
+        if let Some(pane) = self.pane.take() {
+            self.config_options = pane.model.borrow().provider.clone();
+        } else if let Some(model) = PaneModel::current(self.config_options.clone()) {
+            let pane = Rc::new(PaneOptions {
+                model: std::cell::RefCell::new(model),
+                view: cx.weak_entity(),
+            });
+            self.config_options = pane.clone();
+            self.pane = Some(pane);
+        }
+        self.rebuild_selectors(window, cx);
+    }
+
+    pub(crate) fn pane_model(&self) -> Option<PaneModel> {
+        self.pane.as_ref().map(|pane| pane.model.borrow().clone())
+    }
+
     pub fn new(
         config_options: Rc<dyn AgentSessionConfigOptions>,
         agent_server: Rc<dyn AgentServer>,
@@ -117,6 +244,7 @@ impl ConfigOptionsView {
         });
 
         Self {
+            pane: None,
             config_options,
             selectors,
             has_overflow,
@@ -1231,6 +1359,9 @@ fn set_config_option_and_default(
                 return Err(error);
             }
         };
+        if config_options.is_pane_local(&config_id) {
+            return Ok(());
+        }
         // Saving the request would make rejected or normalized choices future defaults.
         if let Some(value) = options
             .iter()
@@ -1864,6 +1995,55 @@ mod tests {
                 "do not save an absent option"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn shared_thread_pane_model_stays_local_and_checks_server_response(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init_test_ui);
+        let agent = Rc::new(TestAgentServer::default());
+        let original = acp::SessionConfigOption::select(
+            "model",
+            "Model",
+            "a",
+            vec![
+                acp::SessionConfigSelectOption::new("a", "A"),
+                acp::SessionConfigSelectOption::new("b", "B"),
+            ],
+        )
+        .category(acp::SessionConfigOptionCategory::Model);
+        let provider = Rc::new(TestSessionConfigOptions::new(vec![original.clone()]));
+        let fs = FakeFs::new(cx.executor());
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, cx| {
+            let view = cx
+                .new(|cx| ConfigOptionsView::new(provider.clone(), agent.clone(), fs, window, cx));
+            view.update(cx, |view, cx| {
+                view.set_split(true, window, cx);
+                assert!(view.cycle_category_option(
+                    acp::SessionConfigOptionCategory::Model,
+                    false,
+                    window,
+                    cx
+                ));
+            });
+            view
+        });
+        cx.run_until_parked();
+        assert!(agent.saved_defaults.lock().is_empty());
+        assert!(provider.set_values.borrow().is_empty());
+        let pane = view.read_with(cx, |view, _| view.pane_model().expect("local model"));
+        assert_eq!(pane.value.0.as_ref(), "b");
+        let sender = provider.defer_next_response();
+        let apply = cx.update(|_, cx| pane.apply(cx));
+        sender
+            .send(Ok(vec![original]))
+            .expect("send authoritative response");
+        assert!(
+            apply.await.is_err(),
+            "a normalized model must not receive the prompt"
+        );
     }
 
     #[gpui::test]

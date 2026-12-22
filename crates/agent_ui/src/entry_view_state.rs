@@ -58,6 +58,7 @@ pub struct EntryViewState {
     project: WeakEntity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     entries: Vec<Entry>,
+    pub(crate) hidden_entries: HashSet<usize>,
     session_capabilities: SharedSessionCapabilities,
     agent_id: AgentId,
     expanded_thinking_blocks: HashSet<(usize, usize)>,
@@ -82,6 +83,7 @@ impl EntryViewState {
             project,
             thread_store,
             entries: Vec::new(),
+            hidden_entries: HashSet::default(),
             session_capabilities,
             agent_id,
             expanded_thinking_blocks: HashSet::default(),
@@ -607,6 +609,11 @@ impl EntryViewState {
     pub fn remove(&mut self, range: Range<usize>) {
         self.entries.drain(range.clone());
 
+        self.hidden_entries = self
+            .hidden_entries
+            .iter()
+            .filter_map(|&index| reindex_after_removal(index, &range))
+            .collect();
         self.expanded_compactions = self
             .expanded_compactions
             .iter()
