@@ -6130,6 +6130,74 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_queueing_message_preserves_edits_during_content_resolution(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+
+        let thread = active_thread(&conversation, cx);
+        let editor = message_editor(&conversation, cx);
+        thread.update_in(cx, |view, window, cx| {
+            editor.update(cx, |editor, cx| editor.set_text("First prompt", window, cx));
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+
+        let session_id = thread.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        cx.focus(&editor);
+        cx.simulate_input("Follow-up");
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id,
+                acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                    "Streaming response".into(),
+                )),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Follow-up"
+        );
+
+        thread.update_in(cx, |view, window, cx| {
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
+            view.send(window, cx);
+            editor.update(cx, |editor, cx| {
+                editor.set_text("Follow-up with more detail", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        thread.read_with(cx, |view, cx| {
+            assert_eq!(editor.read(cx).text(cx), "Follow-up with more detail");
+            assert!(view.message_queue.is_empty());
+            assert!(view.thread_error.is_some());
+        });
+
+        thread.update_in(cx, |view, window, cx| {
+            view.queue_expanded = false;
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+        thread.read_with(cx, |view, cx| {
+            assert!(editor.read(cx).is_empty(cx));
+            assert!(view.queue_expanded);
+            let queued = view.message_queue.first().expect("queued follow-up");
+            assert_eq!(
+                queued.content,
+                vec![acp_v2::ContentBlock::from("Follow-up with more detail")]
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_auto_sending_queued_messages_preserves_focus(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -7953,9 +8021,16 @@ pub(crate) mod tests {
         secondary.update_in(cx, |view, window, cx| view.send(window, cx));
         cx.run_until_parked();
         assert_eq!(selected.lock().0.as_ref(), "a");
+        secondary.read_with(cx, |view, cx| {
+            let pending = view.pending_split_prompt.as_ref().expect("waiting prompt");
+            assert_eq!(pending.read(cx).text(cx), "second");
+        });
+        assert!(cx.debug_bounds("pending-split-prompt").is_some());
         connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
         assert_eq!(selected.lock().0.as_ref(), "b");
+        assert!(secondary.read_with(cx, |view, _| view.pending_split_prompt.is_none()));
+        assert!(cx.debug_bounds("pending-split-prompt").is_none());
         cx.update(|_, cx| {
             connection.send_update(
                 session_id.clone(),

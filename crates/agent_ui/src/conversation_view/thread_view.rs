@@ -849,6 +849,7 @@ pub struct ThreadView {
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     split_gate: Option<Rc<SplitGate>>,
     pub is_loading_contents: bool,
+    pub(super) pending_split_prompt: Option<Entity<MessageEditor>>,
     pub new_server_version_available: Option<SharedString>,
     pub history_unavailable: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
@@ -1316,7 +1317,7 @@ impl ThreadView {
                 editor.set_text(initial_title, window, cx);
                 editor
             });
-            let version = Self::title_editor_version(editor.read(cx), cx);
+            let version = Self::editor_buffer_version(editor.read(cx), cx);
             subscriptions.push(cx.subscribe_in(&editor, window, Self::handle_title_editor_event));
             (editor, version)
         };
@@ -1540,6 +1541,7 @@ impl ThreadView {
             discarded_partial_edits: HashSet::default(),
             split_gate: None,
             is_loading_contents: false,
+            pending_split_prompt: None,
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
@@ -1738,6 +1740,40 @@ impl ThreadView {
                 .is_some_and(|profile| profile.tools.is_empty())
         });
         message_editor.update(cx, |message_editor, cx| message_editor.contents(expand, cx))
+    }
+
+    fn take_message_contents(
+        &self,
+        message_editor: Entity<MessageEditor>,
+        show_pending_split_prompt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>>> {
+        let version = Self::editor_buffer_version(message_editor.read(cx).editor().read(cx), cx);
+        let contents = self.resolve_message_contents(&message_editor, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let (contents, tracked_buffers) = contents.await?;
+            this.update_in(cx, |this, window, cx| {
+                // Resolving mentions can yield while the user keeps typing.
+                let editor = message_editor.read(cx).editor().read(cx);
+                if Self::editor_buffer_version(editor, cx) != version || editor.read_only(cx) {
+                    return Err(anyhow!(
+                        "The draft changed while preparing the message. Send it again when ready."
+                    ));
+                }
+                if contents.is_empty() {
+                    return Ok(None);
+                }
+                if show_pending_split_prompt {
+                    this.pending_split_prompt =
+                        Some(this.queued_prompt_editor(contents.clone(), window, cx));
+                    cx.notify();
+                }
+                message_editor.update(cx, |editor, cx| editor.clear(window, cx));
+                Ok(Some((contents, tracked_buffers)))
+            })?
+        })
     }
 
     pub fn current_model_id(&self, cx: &App) -> Option<String> {
@@ -2556,21 +2592,21 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Resolve the editor contents before clearing it: the resolve task
-        // reads the editor lazily, so clearing first would wipe the contents.
-        let contents = self.resolve_message_contents(&message_editor, cx);
+        let contents = self.take_message_contents(message_editor, false, window, cx);
         self.thread_error.take();
         self.thread_feedback.clear();
         self.editing_message.take();
 
         cx.spawn_in(window, async move |this, cx| {
-            let (mut content, tracked_buffers) = contents.await?;
-
-            cx.update(|window, cx| {
-                message_editor.update(cx, |message_editor, cx| {
-                    message_editor.clear(window, cx);
-                });
-            })?;
+            let Some((mut content, tracked_buffers)) = (match contents.await {
+                Ok(contents) => contents,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                    return Ok(());
+                }
+            }) else {
+                return Ok(());
+            };
 
             // Strip the leading `/command` from the first text block; whatever
             // remains (including any later mention blocks) becomes the queued
@@ -2612,7 +2648,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let contents = self.resolve_message_contents(&message_editor, cx);
+        let show_pending_split_prompt = self.split_gate.is_some();
+        let contents =
+            self.take_message_contents(message_editor, show_pending_split_prompt, window, cx);
 
         self.thread_error.take();
         self.thread_feedback.clear();
@@ -2629,23 +2667,7 @@ impl ThreadView {
                 .ok();
         }
 
-        let contents_task = cx.spawn_in(window, async move |_this, cx| {
-            let (contents, tracked_buffers) = contents.await?;
-
-            if contents.is_empty() {
-                return Ok(None);
-            }
-
-            let _ = cx.update(|window, cx| {
-                message_editor.update(cx, |message_editor, cx| {
-                    message_editor.clear(window, cx);
-                });
-            });
-
-            Ok(Some((contents, tracked_buffers)))
-        });
-
-        self.send_content(contents_task, false, window, cx);
+        self.send_content(contents, false, window, cx);
     }
 
     pub fn send_content(
@@ -2678,6 +2700,7 @@ impl ThreadView {
         let guard = cx.new(|_| ());
         cx.observe_release(&guard, |this, _guard, cx| {
             this.is_loading_contents = false;
+            this.pending_split_prompt = None;
             cx.notify();
         })
         .detach();
@@ -3240,22 +3263,24 @@ impl ThreadView {
             return;
         }
 
-        let contents = self.resolve_message_contents(&message_editor, cx);
+        self.thread_error = None;
+        self.thread_error_markdown = None;
+        cx.notify();
+        let contents = self.take_message_contents(message_editor, false, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let (content, tracked_buffers) = contents.await?;
-
-            if content.is_empty() {
-                return Ok::<(), anyhow::Error>(());
+            match contents.await {
+                Ok(Some((content, tracked_buffers))) => {
+                    this.update_in(cx, |this, window, cx| {
+                        this.add_to_queue(content, tracked_buffers, window, cx);
+                    })?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                }
             }
-
-            this.update_in(cx, |this, window, cx| {
-                this.add_to_queue(content, tracked_buffers, window, cx);
-                message_editor.update(cx, |message_editor, cx| {
-                    message_editor.clear(window, cx);
-                });
-            })?;
-            Ok(())
+            anyhow::Ok(())
         })
         .detach_and_log_err(cx);
     }
@@ -3271,7 +3296,32 @@ impl ThreadView {
         // can capture it before the entry (which owns the subscription) exists.
         let id = self.message_queue.next_id();
 
-        let editor = cx.new(|cx| {
+        let editor = self.queued_prompt_editor(content.clone(), window, cx);
+        let subscription =
+            cx.subscribe_in(&editor, window, move |this, _editor, event, window, cx| {
+                this.handle_queue_editor_event(id, event, window, cx);
+            });
+
+        self.message_queue.enqueue(QueueEntry {
+            id,
+            content,
+            tracked_buffers,
+            steer: false,
+            editor,
+            _subscription: subscription,
+        });
+        self.queue_expanded = true;
+        self.sync_queue_flag_to_native_thread(cx);
+        cx.notify();
+    }
+
+    fn queued_prompt_editor(
+        &self,
+        content: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<MessageEditor> {
+        cx.new(|cx| {
             let mut editor = MessageEditor::new(
                 self.workspace.clone(),
                 self.project.clone(),
@@ -3287,25 +3337,9 @@ impl ThreadView {
                 cx,
             );
             editor.set_read_only(true, cx);
-            editor.set_source_message(content.clone(), window, cx);
+            editor.set_source_message(content, window, cx);
             editor
-        });
-
-        let subscription =
-            cx.subscribe_in(&editor, window, move |this, _editor, event, window, cx| {
-                this.handle_queue_editor_event(id, event, window, cx);
-            });
-
-        self.message_queue.enqueue(QueueEntry {
-            id,
-            content,
-            tracked_buffers,
-            steer: false,
-            editor,
-            _subscription: subscription,
-        });
-        self.sync_queue_flag_to_native_thread(cx);
-        cx.notify();
+        })
     }
 
     fn handle_queue_editor_event(
@@ -3689,7 +3723,7 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn title_editor_version(editor: &Editor, cx: &App) -> Option<(gpui::EntityId, clock::Global)> {
+    fn editor_buffer_version(editor: &Editor, cx: &App) -> Option<(gpui::EntityId, clock::Global)> {
         editor
             .buffer()
             .read(cx)
@@ -3714,7 +3748,7 @@ impl ThreadView {
         }
         self.title_editor_sync_version = self.title_editor.update(cx, |editor, cx| {
             editor.set_text(title, window, cx);
-            Self::title_editor_version(editor, cx)
+            Self::editor_buffer_version(editor, cx)
         });
     }
 
@@ -3732,7 +3766,7 @@ impl ThreadView {
                 }
 
                 // BufferEdited has no origin; equal text can still be an explicit user rename.
-                let version = Self::title_editor_version(title_editor.read(cx), cx);
+                let version = Self::editor_buffer_version(title_editor.read(cx), cx);
                 if version.is_some() && version == self.title_editor_sync_version {
                     return;
                 }
@@ -4455,7 +4489,12 @@ impl ThreadView {
         };
         let has_awaiting_permission = awaiting_permission.is_some();
 
-        if changed_buffers.is_empty() && !has_plan && queue_is_empty && !has_awaiting_permission {
+        if changed_buffers.is_empty()
+            && !has_plan
+            && queue_is_empty
+            && self.pending_split_prompt.is_none()
+            && !has_awaiting_permission
+        {
             return None;
         }
 
@@ -4541,6 +4580,22 @@ impl ThreadView {
                         .when(queue_expanded, |parent| {
                             parent.child(self.render_message_queue_entries(window, cx))
                         })
+                    })
+                    .when_some(self.pending_split_prompt.clone(), |this, editor| {
+                        this.child(
+                            v_flex()
+                                .debug_selector(|| "pending-split-prompt".into())
+                                .border_t_1()
+                                .border_color(cx.theme().colors().border)
+                                .p_2()
+                                .gap_1()
+                                .child(
+                                    Label::new("Waiting for the shared thread")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(editor),
+                        )
                     }),
             )
             .into_any()
