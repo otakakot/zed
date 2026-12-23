@@ -6,6 +6,7 @@
 Zedz は [Zed](https://github.com/zed-industries/zed) の macOS 向けフォークです。[otakakot](https://github.com/otakakot) が以下の機能を追加しました。
 
 - **AI スレッドの分割** — モデルを変更できるスレッドで「Split Thread Right」を選ぶと、右に新しいペインが開きます。各ペインでモデル、入力欄、履歴の表示と検索は独立しています。AI は全ペインの会話を参照できるので、一方で設計を相談し、もう一方で別のモデルに実装を依頼できます。送信は順番に処理され、最後の分割を閉じると全履歴が再び表示されます。
+- **AI パネルの別ウィンドウ表示** — AI パネル上部のウィンドウが重なったアイコン（Open Agent in New Window）を押すと、分割したペインや入力中の文章を保ったままパネル全体が別ウィンドウに移り、元の画面でコードを広く表示できます。別ウィンドウの左下向きの矢印が付いたアイコン（Return Agent to Workspace）を押すか、ウィンドウを閉じると元の位置に戻ります。
 - **公式 Zed との併用** — [`./script/build-zedz --install`](./script/build-zedz) で `~/Applications/Zedz.app` と専用 CLI `~/.local/bin/zedz` をインストールできます。`zedz .` で現在のディレクトリを開けます。
 - **Zed の設定を共有** — 設定やキーバインドは両アプリで同じ `~/.config/zed` を使います。どちらで編集しても両方に反映されます。拡張機能やデータベースはアプリごとに管理します。
 - **起動時の[自動更新](./script/update-zedz)** — その日最初の起動時に、バックグラウンドで上流の `main` を確認します。`.github/workflows/`、`docs/`、ルートの `README.md`・`CONTRIBUTING.md`・`AGENTS.md` だけの変更はスキップします。それ以外の更新は専用の Git worktree でローカルの `main` と統合し、関連テストとビルドに成功した場合だけアプリを更新します。変更は次回起動時に反映されます。作業中のファイルやローカルの `main` は変更しません。更新用の作業場所とビルド成果物は `~/Library/Caches/Zedz/` で再利用します。

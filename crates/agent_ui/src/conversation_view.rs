@@ -7866,8 +7866,10 @@ pub(crate) mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn shared_thread_pane_serializes_models_and_separates_history(cx: &mut TestAppContext) {
+    pub(crate) fn connection_with_models() -> (
+        StubAgentConnection,
+        Arc<Mutex<acp_v2::SessionConfigValueId>>,
+    ) {
         #[derive(Clone)]
         struct Models(Arc<Mutex<acp_v2::SessionConfigValueId>>);
         impl acp_thread::AgentSessionConfigOptions for Models {
@@ -7897,11 +7899,21 @@ pub(crate) mod tests {
                 Task::ready(Ok(self.config_options()))
             }
         }
-        init_test(cx);
         let selected = Arc::new(Mutex::new(acp_v2::SessionConfigValueId::new("a")));
         let models = Models(selected.clone());
         let connection =
             StubAgentConnection::new().with_config_options(move || Rc::new(models.clone()));
+        (connection, selected)
+    }
+
+    pub(crate) fn second_pane(view: &ConversationView) -> &Entity<ThreadView> {
+        view.split_views.first().expect("second pane")
+    }
+
+    #[gpui::test]
+    async fn shared_thread_pane_serializes_models_and_separates_history(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, selected) = connection_with_models();
         let (conversation, cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
         add_to_workspace_with_size(conversation.clone(), true, cx);
@@ -7914,7 +7926,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let secondary = conversation.update_in(cx, |view, window, cx| {
             view.split_thread(window, cx);
-            view.split_views.first().expect("second pane").clone()
+            second_pane(view).clone()
         });
         secondary.update_in(cx, |pane, window, cx| {
             assert_eq!(thread, pane.thread);

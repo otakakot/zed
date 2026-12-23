@@ -1263,6 +1263,13 @@ pub struct AgentPanel {
     last_context_source: Option<AgentContextSource>,
 
     is_active: bool,
+    detached_window: Option<DetachedAgentWindow>,
+}
+
+struct DetachedAgentWindow {
+    handle: gpui::AnyWindowHandle,
+    _closed: Subscription,
+    _workspace_released: Subscription,
 }
 
 impl AgentPanel {
@@ -1684,6 +1691,7 @@ impl AgentPanel {
             retained_thread_subscriptions: HashMap::default(),
             last_context_source: None,
             is_active: false,
+            detached_window: None,
         };
 
         panel.ensure_native_agent_connection(cx);
@@ -3802,8 +3810,83 @@ impl AgentPanel {
         theme_settings::reset_agent_buffer_font_size(cx);
     }
 
+    fn detach_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let panel = cx.entity();
+        let bounds = gpui::Bounds::centered(
+            window.display(cx).map(|display| display.id()),
+            gpui::size(px(1100.), px(800.)),
+            cx,
+        );
+        let opening = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Zedz — Agent".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(gpui::size(MIN_PANEL_WIDTH, px(320.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let handle = window.window_handle();
+                let weak_panel = panel.downgrade();
+                let closed = cx.on_window_closed(move |cx, id| {
+                    if id != handle.window_id() {
+                        return;
+                    }
+                    let weak_panel = weak_panel.clone();
+                    cx.defer(move |cx| {
+                        let Some(panel) = weak_panel.upgrade() else {
+                            return;
+                        };
+                        panel.update(cx, |panel, cx| {
+                            if panel
+                                .detached_window
+                                .as_ref()
+                                .is_some_and(|detached| detached.handle == handle)
+                            {
+                                panel.detached_window = None;
+                                cx.emit(PanelEvent::Activate);
+                                cx.notify();
+                            }
+                        });
+                    });
+                });
+                let workspace_released =
+                    cx.observe_release_in(&workspace, window, |_, window, _| {
+                        window.remove_window();
+                    });
+                panel.update(cx, |panel, cx| {
+                    if !panel.is_active || panel.detached_window.is_some() {
+                        window.remove_window();
+                        return;
+                    }
+                    panel.detached_window = Some(DetachedAgentWindow {
+                        handle,
+                        _closed: closed,
+                        _workspace_released: workspace_released,
+                    });
+                    if panel.zoomed {
+                        cx.emit(PanelEvent::ZoomOut);
+                    }
+                    cx.emit(PanelEvent::Close);
+                    panel.activation_focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                });
+                panel
+            },
+        );
+        opening.detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
     pub fn toggle_zoom(&mut self, _: &ToggleZoom, window: &mut Window, cx: &mut Context<Self>) {
-        if self.zoomed {
+        if self.detached_window.is_some() {
+            window.zoom_window();
+        } else if self.zoomed {
             cx.emit(PanelEvent::ZoomOut);
         } else {
             if !self.focus_handle(cx).contains_focused(window, cx) {
@@ -5151,7 +5234,25 @@ impl Panel for AgentPanel {
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_active = active;
+        if !active && self.detached_window.is_some() {
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace
+                        .read(cx)
+                        .fallback_focus_handle(window, cx)
+                        .focus(window, cx);
+                }
+            });
+        }
         if active {
+            if let Some(detached) = self.detached_window.take() {
+                detached
+                    .handle
+                    .update(cx, |_, window, _| window.remove_window())
+                    .log_err();
+                cx.notify();
+            }
             self.ensure_thread_initialized(window, cx);
         }
     }
@@ -6354,7 +6455,27 @@ impl AgentPanel {
                         .children(sandbox_status)
                         .children(split_button)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
-                        .child(full_screen_button)
+                        .when(self.detached_window.is_some(), |bar| {
+                            bar.child(
+                                IconButton::new("dock-agent", IconName::ReturnToWindow)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Return Agent to Workspace"))
+                                    .on_click(|_, window, _| window.remove_window()),
+                            )
+                        })
+                        .when(self.detached_window.is_none(), |bar| {
+                            bar.when(!showing_terminal, |bar| {
+                                bar.child(
+                                    IconButton::new("detach-agent", IconName::NewWindow)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Open Agent in New Window"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.detach_panel(window, cx)
+                                        })),
+                                )
+                            })
+                            .child(full_screen_button)
+                        })
                         .child(self.render_panel_options_menu(window, cx)),
                 )
                 .into_any_element()
@@ -9639,6 +9760,63 @@ mod tests {
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_detached_agent_panel(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        use crate::conversation_view::tests::{connection_with_models, second_pane};
+        let (connection, _) = connection_with_models();
+        open_thread_with_connection(&panel, connection, &mut cx);
+        let conversation = panel.read_with(&cx, |panel, _| {
+            panel
+                .visible_conversation_view()
+                .expect("conversation")
+                .clone()
+        });
+        conversation.update_in(&mut cx, |view, window, cx| {
+            view.split_thread(window, cx);
+            second_pane(view)
+                .read(cx)
+                .message_editor
+                .clone()
+                .update(cx, |editor, cx| {
+                    editor.set_text("unsent draft", window, cx);
+                });
+        });
+        let session = active_session_id(&panel, &cx);
+        for reopen_dock in [false, true] {
+            panel.update_in(&mut cx, AgentPanel::detach_panel);
+            cx.run_until_parked();
+            let handle = panel.read_with(&cx, |panel, _| {
+                assert!(!panel.is_active);
+                panel
+                    .detached_window
+                    .as_ref()
+                    .expect("detached window")
+                    .handle
+            });
+            if reopen_dock {
+                panel.update(&mut cx, |_, cx| cx.emit(PanelEvent::Activate));
+            } else {
+                handle
+                    .update(&mut cx, |_, window, _| window.remove_window())
+                    .expect("close agent window");
+            }
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, _| {
+                assert!(panel.is_active);
+                assert!(panel.detached_window.is_none());
+            });
+            assert_eq!(session, active_session_id(&panel, &cx));
+            conversation.read_with(&cx, |view, cx| {
+                assert_eq!(
+                    second_pane(view).read(cx).message_editor.read(cx).text(cx),
+                    "unsent draft"
+                );
+                assert!(!cx.windows().contains(&handle));
+            });
         }
     }
 
